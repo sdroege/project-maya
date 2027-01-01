@@ -129,6 +129,7 @@ struct args {
     nc::kv_config kv;
     bool        kv_capabilities = false;
     std::string kv_streaming = "auto";
+    bool        kv_streaming_given = false;
     int64_t     kv_resident = 0;
     std::string backend = "cpu";
     std::string prefill = "512";
@@ -286,6 +287,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--kv-streaming needs auto, on or off";
             }
             a.kv_streaming = v;
+            a.kv_streaming_given = true;
         } else if (f == "--kv-resident") {
             if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
                 return "--kv-resident needs a number of positions, 0 or more";
@@ -972,9 +974,38 @@ int run(int argc, char ** argv) {
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
             c.repeatable = repeatable;
-            if (env_i64("MAYA_NC_ATTN_ROWS_REAL_POC", 0, 1, 0) != 0) {
+            const bool attn_rows_real_poc = env_i64("MAYA_NC_ATTN_ROWS_REAL_POC", 0, 1, 0) != 0;
+            const bool mtp_rows_real_poc = env_i64("MAYA_NC_MTP_ROWS_REAL_POC", 0, 1, 0) != 0;
+            if ((attn_rows_real_poc || mtp_rows_real_poc) && a.kv_streaming_given && a.kv_streaming != "off") {
+                return fail("real-row PoCs require --kv-streaming off; unset it or pass --kv-streaming off", 2);
+            }
+            if (attn_rows_real_poc) {
                 c.n_seq_max = std::max<int32_t>(c.n_seq_max, 2);
                 c.kv_streaming = "off";
+            }
+            if (mtp_rows_real_poc) {
+                c.n_seq_max = std::max<int32_t>(c.n_seq_max, 2);
+                c.kv_streaming = "off";
+                c.mtp = true;
+            }
+            if (env_i64("MAYA_NC_MTP_BATCH_POC", 0, 1, 0) != 0) {
+                c.n_seq_max = std::max<int32_t>(c.n_seq_max, 2);
+                if (!a.kv_streaming_given) {
+                    c.kv_streaming = "off";
+                } else if (a.kv_streaming != "off") {
+                    std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC does not support KV streaming; "
+                                         "drafting will fall back to serial when streaming is active\n");
+                }
+                c.mtp = true;
+            }
+            if (env_i64("MAYA_NC_STEP_BATCH_NTP", 0, 1, 0) != 0) {
+                c.n_seq_max = std::max<int32_t>(c.n_seq_max, 2);
+                if (!a.kv_streaming_given) {
+                    c.kv_streaming = "off";
+                } else if (a.kv_streaming != "off") {
+                    std::fprintf(stderr, "nemochonk: non-TP batched trunk step_batch PoC does not support KV "
+                                         "streaming; the batched path will fall back to serial when active\n");
+                }
             }
             if (!a.rhelper.empty() && a.backend == "sycl") {
                 return fail("--rhelper is supported for CUDA and HIP backends only", 2);
@@ -983,10 +1014,25 @@ int run(int argc, char ** argv) {
             c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);
             nc::startup_phase("backend ready (CUDA init, planner, weight upload, buffers)");
-            if (env_i64("MAYA_NC_ATTN_ROWS_REAL_POC", 0, 1, 0) != 0) {
+            if (attn_rows_real_poc) {
                 const int poc_rc = nc::cuda_attn_rows_real_self_test(*be);
                 if (poc_rc == 1) { return fail("real-cache attention PoC failed", 1); }
                 if (poc_rc == 2) { say("maya-nemochonk: real-cache attention PoC skipped"); }
+            }
+            if (mtp_rows_real_poc) {
+                const int poc_rc = nc::cuda_mtp_rows_real_self_test(*be);
+                if (poc_rc == 1) { return fail("real MTP rows PoC failed", 1); }
+                if (poc_rc == 2) { say("maya-nemochonk: real MTP rows PoC skipped"); }
+            }
+            if (env_i64("MAYA_NC_MTP_BATCH_POC", 0, 1, 0) != 0) {
+                const int poc_rc = nc::cuda_mtp_batch_ntp_self_test(*be);
+                if (poc_rc == 1) { return fail("non-TP batched MTP draft PoC failed", 1); }
+                if (poc_rc == 2) { say("maya-nemochonk: non-TP batched MTP draft PoC skipped"); }
+            }
+            if (env_i64("MAYA_NC_STEP_BATCH_NTP", 0, 1, 0) != 0) {
+                const int poc_rc = nc::cuda_step_batch_ntp_self_test(*be);
+                if (poc_rc == 1) { return fail("non-TP batched trunk step_batch PoC failed", 1); }
+                if (poc_rc == 2) { say("maya-nemochonk: non-TP batched trunk step_batch PoC skipped"); }
             }
 #endif
         }

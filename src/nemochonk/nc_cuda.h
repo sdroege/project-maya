@@ -47,6 +47,20 @@ int cuda_kv_convert_self_test(int device_id, std::ostream & out);
 // Real per-sequence KV attention PoC. Returns 0 on pass, 1 on mismatch, 2 if unsupported.
 int cuda_attn_rows_real_self_test(backend &be);
 
+// Real MTP head rows PoC: captures serial draft head inputs/outputs and replays the shared head
+// projection with T=2 rows. Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+int cuda_mtp_rows_real_self_test(backend &be);
+
+// Non-TP batched MTP draft PoC: two independent sequences draft two tokens each across two depths of
+// the MTP head, each on its own mtp_kv, compared against serial draft_p calls from identical restored
+// state. Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+int cuda_mtp_batch_ntp_self_test(backend &be);
+
+// Non-TP batched trunk step_batch startup self-test: two independent sequences advance one token each in one
+// batched trunk pass, compared against two serial steps from identical restored state (logits, lengths, KV
+// content). Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+int cuda_step_batch_ntp_self_test(backend &be);
+
 // Runs an experts-only CUDA/HIP helper process serving MoE expert slices to a lead process over POSIX SHM.
 int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name);
 

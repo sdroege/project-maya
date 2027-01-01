@@ -17157,6 +17157,7 @@ __device__ __forceinline__ void nc_hip_moe_up_chunk_2r(const uint8_t * r0, const
     }
     for (int b = 0; b < nb; b += 8) {
         const int       bi   = b + blk_in_8;
+        if (bi >= nb) { continue; }
         const uint8_t * blk0 = r0 + (size_t) bi * 17u;
         const float     dw0  = nc_e8m0_half(__ldg(blk0));
         uint32_t        w4_0 = 0;
@@ -17231,6 +17232,7 @@ __device__ __forceinline__ void nc_hip_moe_down_chunk_2r(const uint8_t * r0, con
     }
     for (int b = 0; b < nb; b += 8) {
         const int       bi   = b + blk_in_8;
+        if (bi >= nb) { continue; }
         const uint8_t * blk0 = r0 + (size_t) bi * 17u;
         const float     dw0  = nc_e8m0_half(__ldg(blk0));
         uint32_t        w4_0 = 0;
@@ -22125,6 +22127,7 @@ struct Workspace {
     float * k = nullptr, * v = nullptr, * attn_out = nullptr;
     float * routed = nullptr, * routed_norm = nullptr, * latent = nullptr, * routed_out = nullptr;
     float * router_logits = nullptr, * scores_idx = nullptr, * scores_attn = nullptr, * logits = nullptr;
+    float * mtp_gather = nullptr;
     float * mqa_part_o = nullptr, * mqa_part_ml = nullptr;
     uint2 * ar_dma_d = nullptr;
     uint2 * ar_dma_d1 = nullptr;
@@ -23535,6 +23538,7 @@ class cuda_backend final : public backend {
             const size_t q8_max_in  = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_,
                                                                   (int64_t) std::max<uint32_t>(1, k_) * fx_w, 128});
             const size_t x16_max_in = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_, 128});
+            const size_t gather_fl  = (!tp && di_idx == 0) ? (size_t) kVerifyWindow * (size_t) E_ : 0u;
 #if defined(MAYA_USE_SYCL)
             (void) moe_wmma;
             const int wcap = std::max(bm, wave_cap_override > 0 ? wave_cap_override : bm);
@@ -23569,7 +23573,7 @@ class cuda_backend final : public backend {
                 topk_cap_sycl * ((size_t) topk_ + 2048u + 4u + 2u * (size_t) kTopkMaxP) +
                 (size_t) mqa_cap_sycl * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u) +
                 (tp ? (size_t) kVerifyWindow * (size_t) v_n
-                    : (di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u));
+                    : (di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u)) + gather_fl);
             const size_t dma_el_sycl  = tp ? (size_t) bm * (size_t) std::max<int64_t>({L_ + E_, E_, 1}) : 0u;
             const size_t dma_el1_sycl = tp ? (size_t) bm * (size_t) std::max<int64_t>({L_, E_, 1}) : 0u;
             const size_t dma_fl_sycl  = ((dma_el_sycl + 3u) / 4u) * 2u + ((dma_el1_sycl + 3u) / 4u) * 2u +
@@ -23650,8 +23654,8 @@ class cuda_backend final : public backend {
                                     topk_cap * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
                                     (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u);
-            const size_t log_fl   = tp ? (size_t) kVerifyWindow * (size_t) v_n
-                                        : (di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u);
+            const size_t log_fl   = (tp ? (size_t) kVerifyWindow * (size_t) v_n
+                                        : (di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u)) + gather_fl;
             // wsshrink: the P2P all-reduce buffers hold what the P2P kernels can be handed (tp_ar_rows_cap_plan,
             // tp_ar_width): a prompt-sized step goes through the host DMA all-reduce (w.ar_dma_d), not through them
             const uint64_t ar_f4_est = (((uint64_t) tp_ar_rows_cap_plan(bm, tp, tpn) * (uint64_t) tp_ar_width() + 3ull) / 4ull);
@@ -28150,12 +28154,13 @@ class cuda_backend final : public backend {
             } else {
                 w.logits = w.take(di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u);
                 if (di_idx == 0) {
+                    w.mtp_gather  = w.take((size_t) kVerifyWindow * (size_t) E_);
                     w.part_max    = w.take(256 * kVerifyWindow);
                     w.part_id     = w.take_i(256 * kVerifyWindow);
-                    w.part_sum    = w.take_d(256);
+                    w.part_sum    = w.take_d(256 * kVerifyWindow);
                     w.mx_scalar   = w.take(1);
-                    w.ptop_scalar = w.take(1);
-                    w.id_scalar   = w.take_i(1);
+                    w.ptop_scalar = w.take(kVerifyWindow);
+                    w.id_scalar   = w.take_i(kVerifyWindow);
 #if !defined(MAYA_USE_SYCL)
                     w.d_nf         = reinterpret_cast<uint32_t *>(w.take_i((size_t) kVerifyWindow));
                     w.d_nuc_hist   = reinterpret_cast<uint32_t *>(w.take_i((size_t) kVerifyWindow * 256u));
@@ -31277,6 +31282,12 @@ class cuda_backend final : public backend {
     int32_t poc_gdp_seq_ = -1;
     int poc_gdp_layer_idx_ = -1, poc_gdp_target_T_ = 0;
     uint32_t poc_gdp_mask_ = 0;
+    uint8_t *poc_mtp_buf_ = nullptr;
+    float *poc_mtp_x_ = nullptr, *poc_mtp_hin_ = nullptr;
+    float *poc_mtp_final_mixed_ = nullptr, *poc_mtp_attn_out_ = nullptr;
+    int32_t poc_mtp_seq_ = -1;
+    int poc_mtp_row_ = 0, poc_mtp_target_T_ = 0;
+    uint32_t poc_mtp_mask_ = 0;
 
     int run_real_attn_rows_poc() {
         if (tp_ || devs_.size() != 1) { return 2; }
@@ -31823,8 +31834,418 @@ class cuda_backend final : public backend {
         }
         return (sparse_pass && proj_pass && moe_pass && gdp_pass) ? 0 : 1;
     }
-    bool run_step_batch_single_impl(const std::vector<const step_input *> &) {
-        return false;
+
+    // FIXME: This focused replay duplicates the early MTP head pipeline instead of calling the production row runner.
+    // The end-to-end self-test covers the production path separately.
+    int run_mtp_rows_real_self_test() {
+        if (tp_ || devs_.size() != 1 || !mtp_) { return 2; }
+        const int E = (int) E_;
+        if (E <= 0 || !mtp_token_embd_.d || !mtp_layer_.nextn_enorm || !mtp_layer_.nextn_hnorm ||
+            !mtp_layer_.nextn_eh_proj.d || !mtp_layer_.attn_norm) { return 2; }
+        struct SeqGuard {
+            cuda_backend &be;
+            int32_t s0 = -1, s1 = -1;
+            ~SeqGuard() {
+                try {
+                    if (s0 >= 0) { be.seq_free(s0); }
+                    if (s1 >= 0) { be.seq_free(s1); }
+                } catch (...) {}
+            }
+        } sg{*this};
+        sg.s0 = seq_new();
+        sg.s1 = seq_new();
+        const int32_t s0 = sg.s0, s1 = sg.s1;
+        const int warm = 4;
+        std::vector<int32_t> tok0((size_t) warm), tok1((size_t) warm);
+        for (int i = 0; i < warm; ++i) { tok0[(size_t) i] = 1 + (i % 16); tok1[(size_t) i] = 5 + (i % 16); }
+        seq_input w0, w1;
+        w0.n = warm; w0.tokens = tok0.data();
+        w1.n = warm; w1.tokens = tok1.data();
+        append_options ao;
+        ao.logits = nc::logits_mode::none;
+        append(s0, w0, ao);
+        append(s1, w1, ao);
+        NCCK(cudaDeviceSynchronize());
+        const size_t row_floats = (size_t) E;
+        const size_t bytes = 4 * 2 * row_floats * sizeof(float);
+        uint8_t *poc_mtp_buf = nullptr;
+        NCCK(cudaMalloc(reinterpret_cast<void **>(&poc_mtp_buf), bytes));
+        struct BufGuard {
+            uint8_t *p;
+            ~BufGuard() { if (p) { (void) cudaFree(p); } }
+        } buf_guard{poc_mtp_buf};
+        struct ResetGuard {
+            cuda_backend &be;
+            ~ResetGuard() {
+                be.poc_mtp_buf_ = nullptr;
+                be.poc_mtp_x_ = be.poc_mtp_hin_ = nullptr;
+                be.poc_mtp_final_mixed_ = be.poc_mtp_attn_out_ = nullptr;
+                be.poc_mtp_seq_ = -1;
+                be.poc_mtp_row_ = 0;
+                be.poc_mtp_target_T_ = 0;
+                be.poc_mtp_mask_ = 0;
+            }
+        } reset_guard{*this};
+        poc_mtp_buf_ = poc_mtp_buf;
+        poc_mtp_x_ = reinterpret_cast<float *>(poc_mtp_buf);
+        poc_mtp_hin_ = poc_mtp_x_ + 2 * row_floats;
+        poc_mtp_final_mixed_ = poc_mtp_hin_ + 2 * row_floats;
+        poc_mtp_attn_out_ = poc_mtp_final_mixed_ + 2 * row_floats;
+        poc_mtp_target_T_ = 1;
+        DevCtx & d0 = devs_[0];
+        Workspace & ws = d0.ws;
+        const cudaStream_t st0 = d0.stream;
+        auto capture_one = [&](int32_t seq, int32_t last_tok, int row) -> bool {
+            poc_mtp_seq_ = seq;
+            poc_mtp_row_ = row;
+            poc_mtp_mask_ = 0;
+            std::vector<int32_t> out;
+            std::vector<float> p_out;
+            draft_p(seq, last_tok, 1, 0.0f, out, p_out);
+            NCCK(cudaStreamSynchronize(st0));
+            return poc_mtp_mask_ == 3u;
+        };
+        if (!capture_one(s0, tok0[(size_t) (warm - 1)], 0)) {
+            std::fprintf(stderr, "nemochonk: real MTP rows PoC skipped (seq0 capture failed)\n");
+            return 2;
+        }
+        if (!capture_one(s1, tok1[(size_t) (warm - 1)], 1)) {
+            std::fprintf(stderr, "nemochonk: real MTP rows PoC skipped (seq1 capture failed)\n");
+            return 2;
+        }
+        poc_mtp_seq_ = -1;
+        poc_mtp_row_ = 0;
+        poc_mtp_mask_ = 0;
+        auto run_head = [&](const float * x_rows, const float * h_rows, int rows,
+                            float * final_mixed_out, float * attn_out) {
+            NCCK(cudaMemcpyAsync(ws.x, x_rows, (size_t) rows * E * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, st0));
+            NCCK(cudaMemcpyAsync(ws.streams, h_rows, (size_t) rows * E * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, st0));
+            launch_rmsnorm(ws.x, mtp_layer_.nextn_enorm, ws.ffn_in, E, rows, st0);
+            launch_rmsnorm(ws.streams, mtp_layer_.nextn_hnorm, ws.mixer, E, rows, st0);
+            if ((E & 3) == 0) {
+                const int e4 = (int) (E >> 2);
+                concat2_batch_f4_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) rows, 1u), 256, 0, st0>>>(
+                    ws.ffn_in, ws.mixer, ws.qkv, e4, rows);
+            } else {
+                for (int t = 0; t < rows; ++t) {
+                    concat2_kernel<<<grid_for(E, 256), 256, 0, st0>>>(
+                        ws.ffn_in + (size_t) t * E, ws.mixer + (size_t) t * E,
+                        ws.qkv + (size_t) t * (2 * E), E);
+                }
+            }
+            launch_gemm(ws, mtp_layer_.nextn_eh_proj, ws.qkv, (int) (2 * E), ws.final_mixed, E, rows, false, st0);
+            launch_rmsnorm(ws.final_mixed, mtp_layer_.attn_norm, ws.x, E, rows, st0);
+            NCCK(cudaGetLastError());
+            NCCK(cudaMemcpyAsync(final_mixed_out, ws.final_mixed, (size_t) rows * E * sizeof(float),
+                                 cudaMemcpyDeviceToHost, st0));
+            NCCK(cudaMemcpyAsync(attn_out, ws.x, (size_t) rows * E * sizeof(float),
+                                 cudaMemcpyDeviceToHost, st0));
+            NCCK(cudaStreamSynchronize(st0));
+        };
+        std::vector<float> fm_b((size_t) 2 * E), ao_b((size_t) 2 * E);
+        run_head(poc_mtp_x_, poc_mtp_hin_, 2, fm_b.data(), ao_b.data());
+        std::vector<float> fm_cap((size_t) 2 * E), ao_cap((size_t) 2 * E);
+        NCCK(cudaMemcpyAsync(fm_cap.data(), poc_mtp_final_mixed_, fm_cap.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, st0));
+        NCCK(cudaMemcpyAsync(ao_cap.data(), poc_mtp_attn_out_, ao_cap.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, st0));
+        NCCK(cudaStreamSynchronize(st0));
+        float max_diff = 0.0f, serial_diff = 0.0f, max_abs = 0.0f;
+        for (float v : ao_b) { max_abs = std::max(max_abs, std::fabs(v)); }
+        for (float v : fm_b) { max_abs = std::max(max_abs, std::fabs(v)); }
+        for (int t = 0; t < 2; ++t) {
+            std::vector<float> fm_s((size_t) E), ao_s((size_t) E);
+            run_head(poc_mtp_x_ + (size_t) t * E, poc_mtp_hin_ + (size_t) t * E, 1, fm_s.data(), ao_s.data());
+            for (int i = 0; i < E; ++i) {
+                const size_t p = (size_t) t * E + i;
+                max_diff = std::max(max_diff, std::fabs(fm_b[p] - fm_s[(size_t) i]));
+                max_diff = std::max(max_diff, std::fabs(ao_b[p] - ao_s[(size_t) i]));
+                serial_diff = std::max(serial_diff, std::fabs(fm_b[p] - fm_cap[p]));
+                serial_diff = std::max(serial_diff, std::fabs(ao_b[p] - ao_cap[p]));
+            }
+        }
+        const float tol = 1e-3f * std::max(1.0f, max_abs);
+        const bool pass = max_diff <= tol && serial_diff <= tol;
+        std::fprintf(stderr, "nemochonk: real MTP rows PoC: rows=2 max_diff=%g serial_diff=%g tol=%g %s\n",
+                     (double) max_diff, (double) serial_diff, (double) tol, pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
+
+    // Public entry for the non-TP batched MTP draft PoC (the implementation lives with the
+    // BatchGrp declaration further down, in the private section).
+    int run_mtp_batch_ntp_self_test_public() { return run_mtp_batch_ntp_self_test(); }
+    int run_step_batch_ntp_self_test_public() { return run_step_batch_ntp_self_test(); }
+
+    // Real non-TP single-GPU batched trunk step_batch (the HIP default; other builds still need
+    // MAYA_NC_STEP_BATCH_NTP=1). Advances B>=2 sequences by one token each in one pass: the embeddings, the
+    // shared per-layer projections, the FFN/MoE and the LM head run once over all B rows; the sparse K/V store
+    // + attention and the GDP conv/recurrence run per sequence on that sequence's own state. Flat KV, no MTP,
+    // no streaming or extended KV, one device. Experts are all-VRAM by default; MAYA_NC_BATCH_OFFLOAD_POC=1
+    // also admits RAM/CPU-offloaded experts, which run_moe dispatches to the CPU pool for the B rows. SSD,
+    // helper and host-staged experts stay unsupported. Every constraint is checked up front; a false return
+    // falls through to the serial path and never leaves a sequence half-stepped.
+    bool run_step_batch_single_impl(const std::vector<const step_input *> & v) {
+        static const bool offload_poc = (env_flag("MAYA_NC_BATCH_OFFLOAD_POC") == 1);
+        // MTP models keep the serial trunk here; their draft chains use the separate batched MTP path.
+        if (tp_ || devs_.size() != 1 || mtp_ || kv_stream_on_ || kv_cfg_.extended()) { return false; }
+        if (any_ssd_) { return false; }   // SSD-resident experts stay unsupported
+        if (!offload_poc && (any_ram_ || cpu_moe_)) { return false; }
+        if (v.size() < 2 || v.size() > (size_t) kVerifyWindow || v.size() > (size_t) batch_max_) { return false; }
+        const int B = (int) v.size();
+        std::vector<SeqGpu *> sts((size_t) B);
+        std::vector<int64_t> pos0s((size_t) B);
+        for (int j = 0; j < B; ++j) {
+            const step_input & s = *v[(size_t) j];
+            if (s.logits_out == nullptr) { return false; }
+            if (s.seq < 0 || s.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) s.seq]) { return false; }
+            if (s.token < 0 || (uint32_t) s.token >= info_.n_vocab) { return false; }
+            if (s.ablate || s.verify_window || (s.n_more > 0 && s.more != nullptr)) { return false; }
+            if (s.cvec || s.want_nucleus || s.nucleus_out != nullptr) { return false; }
+            SeqGpu & st = *seqs_[(size_t) s.seq];
+            if (st.len + 1 > n_ctx_ || st.vw_active) { return false; }
+            for (int k = 0; k < j; ++k) { if (sts[(size_t) k] == &st) { return false; } }
+            sts[(size_t) j] = &st;
+            pos0s[(size_t) j] = st.len;
+        }
+        // Per-entry usage: the pass's counters are shared, so split them evenly among the entries that asked for one
+        // (the same rule step_batch's serial fallback uses).
+        if (!any_offload_) { sync_exp_stats(); }
+        const backend_counters usage_at = counters_;
+        std::vector<backend_counters *> usage_out;
+        for (int j = 0; j < B; ++j) {
+            if (v[(size_t) j]->usage != nullptr) { usage_out.push_back(v[(size_t) j]->usage); }
+        }
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const LayerGpu & l = layers_[il];
+            if (l.has_helper || l.has_rhelper || l.has_ssd || l.has_host_stage) { return false; }
+            bool has_ram = false;
+            for (uint8_t t : l.exp_tier) {
+                if (t == 0) { continue; }
+                if (!offload_poc || t != 1) { return false; }   // only RAM (tier 1) beyond VRAM, and only with the gate
+                has_ram = true;
+            }
+            if (!offload_poc && (l.up_table_d != nullptr || l.dn_table_d != nullptr)) { return false; }
+            if (has_ram && !cpu_moe_dispatch_ok(l, B)) { return false; }
+        }
+        DevCtx & d0 = devs_[0];
+        Workspace & w = d0.ws;
+        const cudaStream_t st0 = d0.stream;
+        cudaSetDevice(d0.runtime);
+        NCCK(cudaStreamSynchronize(0));   // drain legacy stream-0 work before this pass
+        const int E = (int) E_, nv = (int) m_.hp.n_vocab;
+        const int qdim = (int) (H_ * D_), adim = (int) (H_ * Vd_), iqdim = (int) (Ih_ * Id_);
+        last_step_warmup_ = false;
+        for (int j = 0; j < B; ++j) {
+            SeqGpu & st = *sts[(size_t) j];
+            idx_ensure(st, st.len + 1);
+            maybe_switch_kv_auto(st, 1);
+        }
+        // 1. Embeddings over all B rows (each row replicated across the S_ wide-residual streams).
+        std::vector<int32_t> toks((size_t) B);
+        for (int j = 0; j < B; ++j) { toks[(size_t) j] = v[(size_t) j]->token; }
+        const uint8_t * embd_tab = token_embd_.d;
+        const int32_t * embd_tok = nullptr;
+        if (token_embd_on_host_ && w.embd_row_d != nullptr && w.d_iota != nullptr && w.embd_row_h != nullptr &&
+            (size_t) B * token_embd_.rb <= w.embd_row_cap) {
+            // The table lives in host memory; stage the B rows through pinned memory like step() does.
+            if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                w.embd_h2d_busy = false;
+            }
+            const size_t rb = (size_t) token_embd_.rb;
+            for (int j = 0; j < B; ++j) {
+                std::memcpy(w.embd_row_h + (size_t) j * rb,
+                            m_.token_embd->data + (size_t) toks[(size_t) j] * rb, rb);
+            }
+            NCCK(cudaMemcpyAsync(w.embd_row_d, w.embd_row_h, (size_t) B * rb, cudaMemcpyHostToDevice, st0));
+            if (w.ev_embd_h2d) {
+                NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
+                w.embd_h2d_busy = true;
+            }
+            embd_tab = w.embd_row_d;
+            embd_tok = w.d_iota;
+        } else if (token_embd_on_host_) {
+            // No pinned staging buffer: copy each row straight to its device slot.
+            for (int j = 0; j < B; ++j) {
+                float * dst = w.streams + (size_t) j * (size_t) S_ * (size_t) E;
+                uint8_t * dst_r = w.embd_row_d + (size_t) j * token_embd_.rb;
+                const uint8_t * src_r = m_.token_embd->data + (size_t) toks[(size_t) j] * token_embd_.rb;
+                NCCK(cudaMemcpyAsync(dst_r, src_r, (size_t) token_embd_.rb, cudaMemcpyHostToDevice, st0));
+                if (token_embd_.type == T_Q8_0) {
+                    embed_q8_0_kernel<<<grid_for((int) (E / 32), 256), 256, 0, st0>>>(dst_r, dst, E, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_q6_k(dst_r, dst, E, (int) S_, st0);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_bf16_kernel<<<grid_for(E, 256), 256, 0, st0>>>(
+                        reinterpret_cast<const uint16_t *>(dst_r), dst, E, (int) S_);
+                } else {
+                    embed_f32_kernel<<<grid_for(E, 256), 256, 0, st0>>>(
+                        reinterpret_cast<const float *>(dst_r), dst, E, (int) S_);
+                }
+            }
+            NCCK(cudaGetLastError());
+        } else {
+            NCCK(cudaMemcpyAsync(w.d_tokens, toks.data(), (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+            embd_tok = w.d_tokens;
+        }
+        if (embd_tok != nullptr) {
+            if (token_embd_.type == T_Q8_0) {
+                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E / 32), 256), (unsigned) B, 1), 256, 0, st0>>>(
+                    embd_tab, token_embd_.rb, embd_tok, w.streams, E, (int) S_);
+            } else if (token_embd_.type == T_Q6_K) {
+                iq_gpu_launch_embed_tokens_q6_k(embd_tab, token_embd_.rb, embd_tok, w.streams, E, (int) S_, B, st0);
+            } else if (token_embd_.type == T_BF16) {
+                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) B, 1), 256, 0, st0>>>(
+                    reinterpret_cast<const uint16_t *>(embd_tab), token_embd_.rb, embd_tok, w.streams, E, (int) S_);
+            } else if (token_embd_.type == T_F32) {
+                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) B, 1), 256, 0, st0>>>(
+                    reinterpret_cast<const float *>(embd_tab), token_embd_.rb, embd_tok, w.streams, E, (int) S_);
+            } else {
+                throw nc::error("cuda backend: token_embd type is not supported");
+            }
+        }
+        NCCK(cudaGetLastError());
+        // 2. Trunk layers: shared wide-read + projections + FFN/MoE over B rows, per-sequence mixers.
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            LayerGpu & l = layers_[il];
+            const bool is_moe = (l.ffn == ffn_kind::moe);
+            launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, B, st0);
+            if (is_moe) { launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, B, st0); }
+            NCCK(cudaGetLastError());
+            if (l.mixer == mixer_kind::gdp) {
+                const int ch = (int) m_.hp.gdp_channels();
+                launch_gemm(w, l.wq, w.x, E, w.qkv, ch, B, false, st0);
+                launch_gemm(w, l.wk, w.x, E, w.qkv + GdpD_, ch, B, true, st0);
+                launch_gemm(w, l.wv, w.x, E, w.qkv + GdpD_ + R_ * GdpD_, ch, B, true, st0);
+                launch_gemm(w, l.wgate, w.x, E, w.gate, (int) GdpV_, B, true, st0);
+                launch_gemm(w, l.ssm_alpha, w.x, E, w.decay, (int) G_, B, true, st0);
+                launch_gemm(w, l.ssm_beta, w.x, E, w.beta, (int) (G_ * R_), B, true, st0);
+                NCCK(cudaGetLastError());
+                for (int j = 0; j < B; ++j) {
+                    SeqGpu & st = *sts[(size_t) j];
+                    auto & gs = st.gdp[(size_t) l.gdp_index];
+                    gdp_conv_batch_kernel<<<grid_for(ch, 256), 256, 0, st0>>>(
+                        w.qkv + (size_t) j * ch, l.ssm_conv_w, gs.conv_hist, w.conv + (size_t) j * ch, ch, 1, nullptr);
+                    NCCK(cudaGetLastError());
+                    gdp_step_reg_batch_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st0>>>(
+                        w.conv + (size_t) j * ch, w.decay + (size_t) j * (int) G_,
+                        w.beta + (size_t) j * (int) (G_ * R_), l.ssm_a, l.ssm_dt, gs.s,
+                        w.o_all + (size_t) j * (int) GdpV_, (int) G_, (int) Vh_, 1, nullptr, 0);
+                    NCCK(cudaGetLastError());
+                }
+                if (Vh_ == 64) {
+                    gated_rmsnorm_fast64_kernel<<<grid_for(B * (int) G_, 8), 256, 0, st0>>>(
+                        w.o_all, w.gate, l.ssm_norm, w.onorm, rms_eps_, (int) G_, B);
+                } else {
+                    gated_rmsnorm_kernel<<<dim3((unsigned) G_, (unsigned) B, 1), (int) Vh_, 0, st0>>>(
+                        w.o_all, w.gate, l.ssm_norm, w.onorm, (int) Vh_, rms_eps_, (int) G_);
+                }
+                NCCK(cudaGetLastError());
+                launch_gemm(w, l.wo, w.onorm, (int) GdpV_, w.mixer, E, B, false, st0);
+            } else {
+                launch_gemm(w, l.wq, w.x, E, w.qkv, qdim, B, false, st0);
+                launch_gemm(w, l.wk, w.x, E, w.k, (int) D_, B, true, st0);
+                launch_gemm(w, l.wv, w.x, E, w.v, (int) Vd_, B, true, st0);
+                launch_gemm(w, l.idx_k, w.x, E, w.idx_k_raw, (int) Id_, B, true, st0);
+                launch_gemm(w, l.idx_proj, w.x, E, w.idx_w, (int) Ih_, B, true, st0);
+                launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, E, B, st0);
+                launch_gemm(w, l.idx_q_b, w.qin, E, w.idx_q, iqdim, B, false, st0);
+                launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, B, st0);
+                scale_kernel<<<grid_for(B * (int) Ih_, 256), 256, 0, st0>>>(w.idx_w, idx_scale_, B * (int) Ih_);
+                NCCK(cudaGetLastError());
+                Workspace w2 = w;
+                for (int j = 0; j < B; ++j) {
+                    SeqGpu & st = *sts[(size_t) j];
+                    const int64_t pos0 = pos0s[(size_t) j];
+                    SeqGpu::KvSt & kv = st.kv[(size_t) l.sparse_index];
+                    const int mode = st.kv_mode;
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), 1u, 1u), 32, 0, st0>>>(
+                        kv.k, w.k + (size_t) j * (int) D_, (int) D_, mode, pos0, nullptr, nullptr, 0, 1);
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), 1u, 1u), 32, 0, st0>>>(
+                        kv.v, w.v + (size_t) j * (int) Vd_, (int) Vd_, mode, pos0, nullptr, nullptr, 0, 1);
+                    if (!kv.no_idx) {
+                        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1u), 32, 0, st0>>>(
+                            kv.idx_k, w.idx_k_norm + (size_t) j * (int) Id_, (int) Id_, idx_kv_mode(), pos0,
+                            nullptr, nullptr, 0, 1);
+                    }
+                    kv.n = pos0 + 1;
+                    w2.qkv = w.qkv + (size_t) j * qdim;
+                    w2.idx_q = w.idx_q + (size_t) j * iqdim;
+                    w2.idx_w = w.idx_w + (size_t) j * (int) Ih_;
+                    w2.scores_idx = w.scores_idx + (size_t) j * (size_t) w.idx_score_stride;
+                    w2.sel = w.sel + (size_t) j * (size_t) topk_;
+                    w2.attn_out = w.attn_out + (size_t) j * adim;
+                    run_sparse_attn_core(kv, w2, (int) H_, pos0, 1, false, false, st0, mode);
+                }
+                NCCK(cudaGetLastError());
+                launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, E, B, false, st0);
+            }
+            NCCK(cudaGetLastError());
+            if (l.ffn != ffn_kind::none) {
+                launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, st0);
+                launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, B, st0);
+                if (l.ffn == ffn_kind::dense) {
+                    launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, B, st0);
+                    launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, st0);
+                } else {
+                    const bool fuse_ww = ((E & 3) == 0);
+                    run_moe(l, w, B, st0, !fuse_ww, false);
+                    if (fuse_ww) {
+                        wide_write_add2_kernel<<<dim3((unsigned) grid_for(E >> 2, 256), (unsigned) B, 1), 256, 0, st0>>>(
+                            w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, E >> 2, (int) S_);
+                    } else {
+                        launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, st0);
+                    }
+                }
+                NCCK(cudaGetLastError());
+            } else {
+                launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, st0);
+                NCCK(cudaGetLastError());
+            }
+        }
+        // 3. Head: wide-read the output norm, then the LM head over all B rows.
+        launch_wide_read(w, hc_head_read_, output_norm_, w.hidden, B, st0);
+        launch_gemm(w, output_, w.hidden, E, w.logits, nv, B, false, st0);
+        NCCK(cudaGetLastError());
+        // 4. Per sequence: logits out, KV lengths and sequence length.
+        for (int j = 0; j < B; ++j) {
+            v[(size_t) j]->logits_out->resize((size_t) nv);
+        }
+        for (int j = 0; j < B; ++j) {
+            NCCK(cudaMemcpyAsync(v[(size_t) j]->logits_out->data(), w.logits + (size_t) j * nv,
+                                (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        }
+        NCCK(cudaStreamSynchronize(st0));
+        for (int j = 0; j < B; ++j) {
+            SeqGpu & st = *sts[(size_t) j];
+            for (auto & kv : st.kv) { kv.n = pos0s[(size_t) j] + 1; }
+            st.len = pos0s[(size_t) j] + 1;
+        }
+        counters_.inputs += (uint64_t) B;
+        step_batch_ntp_rows_ += B;
+        if (!usage_out.empty()) {
+            if (!any_offload_) { sync_exp_stats(); }
+            backend_counters rest;
+            rest.add_delta(usage_at, counters_);
+            uint64_t left = (uint64_t) usage_out.size();
+            for (backend_counters * u : usage_out) {
+                const auto part = [&](uint64_t backend_counters::* f) {
+                    const uint64_t x = rest.*f / left;
+                    u->*f += x;
+                    rest.*f -= x;
+                };
+                part(&backend_counters::expert_hits);     part(&backend_counters::expert_lookups);
+                part(&backend_counters::expert_ram_hits); part(&backend_counters::expert_ssd_hits);
+                part(&backend_counters::expert_promos);   part(&backend_counters::inputs);
+                --left;
+            }
+        }
+        // Per-call proof that the fused pass ran, off by default: MAYA_NC_STEP_BATCH_NTP_LOG=1.
+        static const bool ntp_log = (env_flag("MAYA_NC_STEP_BATCH_NTP_LOG") == 1);
+        if (ntp_log) { std::fprintf(stderr, "nemochonk: non-TP batched trunk step_batch batched %d rows\n", B); }
+        return true;
     }
     
     
@@ -32298,7 +32719,13 @@ class cuda_backend final : public backend {
     // VRAM: 1 KiB on GPU 0 (the picks), on first use.
     void draft_batch(std::vector<draft_chain> & chains) override {
         check_ready_for_inference("draft_batch");
-#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+#if defined(MAYA_USE_HIP)
+        // Non-TP batched MTP draft: single-device, non-TP HIP runs the chains' drafts together, one
+        // pass a depth, instead of one pass a conversation and draft. What the batched path does not
+        // cover (another build, TP, pick, a failed check) goes through backend::draft_batch one by one.
+        if (!tp_ && devs_.size() == 1 && mtp_ && draft_batch_ntp_poc(chains)) { return; }
+        backend::draft_batch(chains);
+#elif defined(MAYA_USE_SYCL)
         backend::draft_batch(chains);
 #else
         static const bool batch_env = (env_flag("MAYA_NC_BATCH") == 1);
@@ -34432,9 +34859,914 @@ class cuda_backend final : public backend {
     int32_t * bm_res_id_ = nullptr;
     float *   bm_res_p_  = nullptr;
     bool      bm_said_   = false;
+    // Non-TP batched MTP draft PoC (MAYA_NC_MTP_BATCH_POC=1): pending catch-up rows that rode in a batched
+    // pass, so the self-test can tell the fused first pass ran instead of a serial flush.
+    int mtp_ntp_poc_fused_rows_ = 0;
+    // Non-TP batched trunk step_batch: rows the fused trunk pass ran, so the self-test can tell the batched
+    // path ran instead of the serial fallback.
+    int step_batch_ntp_rows_ = 0;
     SeqGpu::KvSt & grp_kv(const BatchGrp & g, const LayerGpu & l, int di) const {
         return bgrp_mtp_ ? g.st->mtp_kv_tp[(size_t) di]
                          : g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+    }
+
+    // Embed T token rows of the MTP token table into w.x (one float row per token, single stream).
+    // The table can be host-staged ([embd: host], mtp_token_embd_.d == nullptr): then the rows are
+    // gathered through the workspace pinned buffer like the trunk embedding does, or copied row by
+    // row when the pinned buffer is missing. Shared by the serial draft_p() pass and the batched
+    // non-TP pass; callers bound T by batch_max_, so the staging buffer always holds every row.
+    void embed_mtp_rows(const int32_t * tokens, int T, cudaStream_t st0) {
+        Workspace & w = devs_[0].ws;
+        const int E = (int) E_;
+        const size_t rb = (size_t) mtp_token_embd_.rb;
+        const uint8_t * host_rows = mtp_token_embd_on_host_
+            ? (m_.mtp_token_embd ? m_.mtp_token_embd : m_.token_embd)->data : nullptr;
+        if (T > 1 && !mtp_token_embd_on_host_) {
+            NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+            if (mtp_token_embd_.type == T_Q8_0) {
+                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, E, 1);
+            } else if (mtp_token_embd_.type == T_Q6_K) {
+                iq_gpu_launch_embed_tokens_q6_k(mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, E, 1, T, st0);
+            } else if (mtp_token_embd_.type == T_BF16) {
+                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, E, 1);
+            } else if (mtp_token_embd_.type == T_F32) {
+                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, E, 1);
+            } else {
+                throw error("cuda backend: mtp_token_embd type is not supported");
+            }
+        } else if (T > 1 && mtp_token_embd_on_host_ && w.embd_row_h != nullptr && w.d_iota != nullptr &&
+                   (size_t) T * rb <= w.embd_row_cap) {
+            if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                w.embd_h2d_busy = false;
+            }
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(w.embd_row_h + (size_t) t * rb, host_rows + (size_t) tokens[t] * rb, rb);
+            }
+            NCCK(cudaMemcpyAsync(w.embd_row_d, w.embd_row_h, (size_t) T * rb, cudaMemcpyHostToDevice, st0));
+            if (w.ev_embd_h2d) {
+                NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
+                w.embd_h2d_busy = true;
+            }
+            if (mtp_token_embd_.type == T_Q8_0) {
+                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    w.embd_row_d, mtp_token_embd_.rb, w.d_iota, w.x, E, 1);
+            } else if (mtp_token_embd_.type == T_Q6_K) {
+                iq_gpu_launch_embed_tokens_q6_k(w.embd_row_d, mtp_token_embd_.rb, w.d_iota, w.x, E, 1, T, st0);
+            } else if (mtp_token_embd_.type == T_BF16) {
+                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const uint16_t *>(w.embd_row_d), mtp_token_embd_.rb, w.d_iota, w.x, E, 1);
+            } else if (mtp_token_embd_.type == T_F32) {
+                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for(E, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const float *>(w.embd_row_d), mtp_token_embd_.rb, w.d_iota, w.x, E, 1);
+            } else {
+                throw error("cuda backend: mtp_token_embd type is not supported");
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const uint8_t * row_d = nullptr;
+                if (mtp_token_embd_on_host_) {
+                    uint8_t * dst_r = w.embd_row_d + (size_t) t * rb;
+                    const uint8_t * src_r = host_rows + (size_t) tokens[t] * rb;
+                    if (w.embd_row_h != nullptr) {
+                        if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                            NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                            w.embd_h2d_busy = false;
+                        }
+                        uint8_t * pin_r = w.embd_row_h + (size_t) t * rb;
+                        std::memcpy(pin_r, src_r, rb);
+                        NCCK(cudaMemcpyAsync(dst_r, pin_r, rb, cudaMemcpyHostToDevice, st0));
+                        if (w.ev_embd_h2d) {
+                            NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
+                            w.embd_h2d_busy = true;
+                        }
+                    } else {
+                        NCCK(cudaMemcpyAsync(dst_r, src_r, rb, cudaMemcpyHostToDevice, st0));
+                    }
+                    row_d = dst_r;
+                } else {
+                    row_d = mtp_token_embd_.d + (size_t) tokens[t] * rb;
+                }
+                if (mtp_token_embd_.type == T_Q8_0) {
+                    embed_row_q8_0_kernel<<<grid_for((int) (E / 32), 256), 256, 0, st0>>>(row_d, w.x + (size_t) t * E, E);
+                } else if (mtp_token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_q6_k(row_d, w.x + (size_t) t * E, E, 1, st0);
+                } else if (mtp_token_embd_.type == T_BF16) {
+                    const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
+                    embed_row_bf16_kernel<<<grid_for(E, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E, E);
+                } else if (mtp_token_embd_.type == T_F32) {
+                    const float * row = reinterpret_cast<const float *>(row_d);
+                    embed_row_f32_kernel<<<grid_for(E, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E, E);
+                } else {
+                    throw error("cuda backend: mtp_token_embd type is not supported");
+                }
+            }
+        }
+        NCCK(cudaGetLastError());
+    }
+    // Runs one MTP head pass over T rows that belong to independent sequences (one row group each).
+    // The shared projections (token embedding, nextn norms, eh projection, attention norm, sparse
+    // projections, MoE/FFN, nextn norm) run once over all T rows; the sparse K/V store and the
+    // attention run per row group on that group's sequence mtp_kv; the output projection and the
+    // top-k pick run per group's last row. This is the non-TP counterpart of draft_batch's TP pass:
+    // each row gets the arithmetic draft_p() gives it alone, in one pass of more rows.
+    uint32_t run_mtp_batch_ntp_rows(std::vector<BatchGrp> & grp, const int32_t * tokens, int T,
+                                    bool want_h_out, bool want_top, std::vector<int32_t> & best_out,
+                                    std::vector<float> & p_top_out, bool * used_batched_head = nullptr) {
+        if (T <= 0 || grp.empty()) { return 0; }
+        DevCtx & d = devs_[0];
+        Workspace & w = d.ws;
+        LayerGpu & l = mtp_layer_;
+        const cudaStream_t st0 = mtp_stream0();
+        cudaSetDevice(d.runtime);
+
+        const int E = (int) E_;
+        const int qdim = (int) (H_ * D_);
+        const int adim = (int) (H_ * Vd_);
+        const int iqdim = (int) (Ih_ * Id_);
+        const int nv = (int) m_.hp.n_vocab;
+
+        // 1. Token embeddings over all T rows.
+        embed_mtp_rows(tokens, T, st0);
+
+        // 2. Shared head projections over all T rows (h_src_mode=0: hidden rows in w.streams).
+        launch_rmsnorm(w.x, l.nextn_enorm, w.ffn_in, E, T, st0);
+        launch_rmsnorm(w.streams, l.nextn_hnorm, w.mixer, E, T, st0);
+        if ((E & 3) == 0) {
+            concat2_batch_f4_kernel<<<dim3((unsigned) grid_for((int) (E >> 2), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                w.ffn_in, w.mixer, w.qkv, (int) (E >> 2), T);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                concat2_kernel<<<grid_for(E, 256), 256, 0, st0>>>(
+                    w.ffn_in + (size_t) t * E, w.mixer + (size_t) t * E, w.qkv + (size_t) t * (2 * E), E);
+            }
+        }
+        launch_gemm(w, l.nextn_eh_proj, w.qkv, (int) (2 * E), w.final_mixed, E, T, false, st0);
+        launch_rmsnorm(w.final_mixed, l.attn_norm, w.x, E, T, st0);
+        if (l.ffn == ffn_kind::moe) {
+            launch_rmsnorm(w.final_mixed, l.ffn_pre_exp_norm, w.shortcut, E, T, st0);
+        }
+
+        // 3. Sparse projections over all T rows.
+        launch_gemm(w, l.wq, w.x, E, w.qkv, qdim, T, false, st0);
+        launch_gemm(w, l.wk, w.x, E, w.k, (int) D_, T, true, st0);
+        launch_gemm(w, l.wv, w.x, E, w.v, (int) Vd_, T, true, st0);
+        launch_gemm(w, l.idx_k, w.x, E, w.idx_k_raw, (int) Id_, T, true, st0);
+        launch_gemm(w, l.idx_proj, w.x, E, w.idx_w, (int) Ih_, T, true, st0);
+        launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, E, T, st0);
+        launch_gemm(w, l.idx_q_b, w.qin, E, w.idx_q, iqdim, T, false, st0);
+        launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, st0);
+        scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st0>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+        NCCK(cudaGetLastError());
+
+        // 4. Per row group: store the rows' K/V and index keys on that sequence's mtp_kv, then attend.
+        float * const qkv0 = w.qkv, * const iq0 = w.idx_q, * const iw0 = w.idx_w, * const ao0 = w.attn_out;
+        for (const BatchGrp & g : grp) {
+            SeqGpu::KvSt & kg = g.st->mtp_kv;
+            const int gm = g.st->kv_mode;
+            const unsigned gn = (unsigned) g.n;
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), gn, 1), 32, 0, st0>>>(
+                kg.k, w.k + (size_t) g.r0 * (int) D_, (int) D_, gm, g.pos0, nullptr, nullptr, 0, g.n);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), gn, 1), 32, 0, st0>>>(
+                kg.v, w.v + (size_t) g.r0 * (int) Vd_, (int) Vd_, gm, g.pos0, nullptr, nullptr, 0, g.n);
+            if (!kg.no_idx) {
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), gn, 1), 32, 0, st0>>>(
+                    kg.idx_k, w.idx_k_norm + (size_t) g.r0 * (int) Id_, (int) Id_, idx_kv_mode(), g.pos0,
+                    nullptr, nullptr, 0, g.n);
+            }
+            kg.n = g.pos0 + g.n;
+            w.qkv      = qkv0 + (size_t) g.r0 * (size_t) qdim;
+            w.idx_q    = iq0 + (size_t) g.r0 * (size_t) iqdim;
+            w.idx_w    = iw0 + (size_t) g.r0 * (size_t) Ih_;
+            w.attn_out = ao0 + (size_t) g.r0 * (size_t) adim;
+            try {
+                run_sparse_attn_core(kg, w, (int) H_, g.pos0, g.n, false, false, st0, gm);
+            } catch (...) {
+                w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0;
+                throw;
+            }
+            w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0;
+        }
+        NCCK(cudaGetLastError());
+        launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, E, T, false, st0);
+
+        // 5. Residual, MoE/FFN, nextn norm over all T rows.
+        add_kernel<<<grid_for(T * E, 256), 256, 0, st0>>>(w.final_mixed, w.mixer, T * E);
+        if (l.ffn != ffn_kind::none) {
+            launch_rmsnorm(w.final_mixed, l.ffn_norm, w.ffn_in, E, T, st0);
+            if (l.ffn == ffn_kind::dense) {
+                launch_gemm(w, l.ffn_up, w.ffn_in, E, w.buf_a, (int) l.ffn_width, T, false, st0, /*relu2=*/true);
+                launch_gemm(w, l.ffn_down, w.buf_a, (int) l.ffn_width, w.ffn_out, E, T, false, st0);
+            } else {
+                run_moe(l, w, T, st0);
+            }
+            add_kernel<<<grid_for(T * E, 256), 256, 0, st0>>>(w.final_mixed, w.ffn_out, T * E);
+        }
+        launch_rmsnorm(w.final_mixed, l.nextn_norm, w.hidden, E, T, st0);
+        NCCK(cudaGetLastError());
+
+        // 6. Per group: save the last hidden row, compute the output logits, pick the top token.
+        best_out.clear();
+        p_top_out.clear();
+        if (want_top) {
+            best_out.resize(grp.size());
+            p_top_out.resize(grp.size());
+        }
+        if (want_h_out) {
+            for (const BatchGrp & g : grp) {
+                const int row = g.r0 + g.n - 1;
+                const float * last_h = w.hidden + (size_t) row * (size_t) E;
+                NCCK(cudaMemcpyAsync(g.st->draft_h, last_h, (size_t) E * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+            }
+        }
+        if (want_top) {
+            const int parts = std::min(256, std::max(1, (nv + 255) / 256));
+            const int C = (int) grp.size();
+            const bool batched_head = w.mtp_gather != nullptr &&
+                                      mtp_output_.type == T_Q8_0 && mtp_output_.q8_q != nullptr &&
+                                      (E & 31) == 0;
+            auto top_one = [&](int j, const float * logits) {
+                float * part_max = w.part_max + (size_t) j * 256;
+                int32_t * part_id = w.part_id + (size_t) j * 256;
+                nc_sumexp_t * part_sum = w.part_sum + (size_t) j * 256;
+                logits_online_part_kernel<<<parts, 256, 0, st0>>>(logits, nv, part_max, part_id, part_sum);
+                logits_online_final_kernel<<<1, 256, 0, st0>>>(part_max, part_id, part_sum, parts,
+                                                              w.id_scalar + j, w.ptop_scalar + j);
+            };
+            for (int base = 0; base < C; base += kVerifyWindow) {
+                const int n = std::min(kVerifyWindow, C - base);
+                if (n > 1 && batched_head) {
+                    if (used_batched_head) { *used_batched_head = true; }
+                    for (int j = 0; j < n; ++j) {
+                        const BatchGrp & g = grp[(size_t) (base + j)];
+                        const int row = g.r0 + g.n - 1;
+                        const float * last_h = w.hidden + (size_t) row * (size_t) E;
+                        NCCK(cudaMemcpyAsync(w.mtp_gather + (size_t) j * (size_t) E, last_h,
+                                             (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+                    }
+                    launch_gemm(w, mtp_output_, w.mtp_gather, E, w.logits, nv, n, false, st0);
+                    for (int j = 0; j < n; ++j) { top_one(j, w.logits + (size_t) j * (size_t) nv); }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        const BatchGrp & g = grp[(size_t) (base + j)];
+                        const int row = g.r0 + g.n - 1;
+                        const float * last_h = w.hidden + (size_t) row * (size_t) E;
+                        launch_gemv(mtp_output_, last_h, w.logits, -1, &w, false, st0);
+                        top_one(j, w.logits);
+                    }
+                }
+                NCCK(cudaGetLastError());
+                NCCK(cudaMemcpyAsync(best_out.data() + base, w.id_scalar, (size_t) n * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, st0));
+                NCCK(cudaMemcpyAsync(p_top_out.data() + base, w.ptop_scalar, (size_t) n * sizeof(float),
+                                     cudaMemcpyDeviceToHost, st0));
+                NCCK(cudaStreamSynchronize(st0));
+            }
+            for (size_t j = 0; j < grp.size(); ++j) {
+                if (best_out[j] == 0x7fffffff || p_top_out[j] < 0.0f) { best_out[j] = -1; p_top_out[j] = 0.0f; }
+            }
+        }
+        return (uint32_t) best_out.size();
+    }
+
+    // Non-TP batched MTP draft: run every chain's drafts together, one pass of the MTP head a depth,
+    // each chain on its own mtp_kv. A chain's pending catch-up (what a verify window left for the next
+    // draft) rides in depth 0 with its first draft row,
+    // the way draft_p()'s fused first pass does, when draft_p() would fuse it; otherwise the
+    // catch-up is made alone first, as draft_p() does. Experts are all-VRAM by default;
+    // MAYA_NC_BATCH_OFFLOAD_POC=1 also admits RAM/CPU-offloaded experts in the MTP head, which run_moe
+    // dispatches to the CPU pool for the pass's rows. SSD, helper, remote-helper and host-staged experts
+    // stay unsupported. Returns true when the chains ran batched, false when they must go through
+    // backend::draft_batch one by one.
+    bool draft_batch_ntp_poc(std::vector<draft_chain> & chains) {
+        static const bool offload_poc = (env_flag("MAYA_NC_BATCH_OFFLOAD_POC") == 1);
+        if (tp_ || devs_.size() != 1 || !mtp_) { return false; }
+        // KV streaming changes the KV layout (ring in VRAM + host RAM); the PoC's kv_store_kernel calls in
+        // run_mtp_batch_ntp_rows do not pass ram_base/kv_res, so they would write out of bounds. Fall back to
+        // the serial base path when streaming is active.
+        if (kv_stream_on_) { return false; }
+        // Extended KV modes (KVarN, q8+pt) store packed tiles, not flat rows; kv_store_kernel only handles
+        // flat f32/f16/q8.
+        if (kv_cfg_.extended()) { return false; }
+        const int E = (int) E_;
+        // A host-staged token table ([embd: host]) leaves mtp_token_embd_.d null; embed_mtp_rows() stages
+        // its rows through the workspace pinned buffer like the serial draft_p() pass does.
+        const Workspace & w0 = devs_[0].ws;
+        const bool embd_host_ok = mtp_token_embd_on_host_ && w0.embd_row_d != nullptr &&
+                                  (size_t) batch_max_ * (size_t) mtp_token_embd_.rb <= w0.embd_row_cap;
+        if (E <= 0 || (!mtp_token_embd_.d && !embd_host_ok) || !mtp_layer_.nextn_enorm ||
+            !mtp_layer_.nextn_hnorm || !mtp_layer_.nextn_eh_proj.d || !mtp_layer_.attn_norm ||
+            !mtp_layer_.nextn_norm) { return false; }
+        // Expert placement of the MTP head (the only layer this path runs).
+        if (mtp_layer_.has_helper || mtp_layer_.has_rhelper || mtp_layer_.has_ssd || mtp_layer_.has_host_stage) {
+            return false;
+        }
+        bool mtp_has_ram = (mtp_layer_.n_ram > 0) || mtp_layer_.cpu_in_place;
+        for (uint8_t t : mtp_layer_.exp_tier) {
+            if (t == 0) { continue; }
+            if (t != 1) { return false; }          // SSD and helper tiers stay unsupported
+            if (!offload_poc) { return false; }    // RAM experts need the opt-in gate
+            mtp_has_ram = true;
+        }
+        if (!offload_poc && (mtp_layer_.up_table_d != nullptr || mtp_layer_.dn_table_d != nullptr || mtp_has_ram)) {
+            return false;
+        }
+        for (draft_chain & c : chains) {   // as backend::draft_batch does for every entry
+            c.tokens.clear();
+            c.p.clear();
+            c.steps = 0;
+        }
+        std::vector<int> act;
+        for (size_t i = 0; i < chains.size(); ++i) {
+            const draft_chain & c = chains[i];
+            if (c.seq < 0 || c.n_max <= 0) { continue; }
+            if (c.pick) { return false; }   // the PoC does not step a chain on the host
+            if (c.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) c.seq]) { return false; }
+            const SeqGpu & st = *seqs_[(size_t) c.seq];
+            if (st.len <= 0 || st.len + (int64_t) c.n_max > n_ctx_) { return false; }
+            if (c.last < 0 || (uint32_t) c.last >= info_.n_vocab) { return false; }
+            for (int a : act) {
+                if (chains[(size_t) a].seq == c.seq) { return false; }
+            }
+            act.push_back((int) i);
+        }
+        if (act.size() < 2) { return false; }
+        struct NtpCh {
+            draft_chain * c = nullptr;
+            SeqGpu *      st = nullptr;
+            int           k = 0;        // pending catch-up rows that ride in depth 0
+            int64_t       n_keep = 0;   // the head's K/V rows when the chain is done
+            int           row = 0;      // its (last) row in the pass just launched
+            int32_t       tok = 0;      // the token its next step follows
+            bool          live = true;
+        };
+        std::vector<NtpCh> ch((size_t) act.size());
+        for (size_t i = 0; i < act.size(); ++i) {
+            NtpCh & x = ch[i];
+            x.c    = &chains[(size_t) act[i]];
+            x.st   = seqs_[(size_t) x.c->seq].get();
+            x.tok  = x.c->last;
+        }
+        const int C = (int) ch.size();
+        DevCtx & d0 = devs_[0];
+        Workspace & w = d0.ws;
+        const cudaStream_t st0 = mtp_stream0();
+        cudaSetDevice(d0.runtime);
+        // What draft_p() does before its first pass for each chain: a pending catch-up that rides in depth 0
+        // (its fused first pass), or the catch-up alone when draft_p() would not fuse it.
+        const int row_cap = (int) batch_max_;   // the pass's rows must fit the workspace
+        if (C > row_cap) { return false; }      // every chain contributes at least one row to depth 0
+        // Read-only preview of the depth-0 catch-up split (the setup below repeats it with the actual
+        // idx_ensure/flush): a chain's pending catch-up rides in depth 0 when draft_p() would fuse it.
+        int T0 = 0;
+        for (int i = 0; i < C; ++i) {
+            NtpCh & x = ch[(size_t) i];
+            const SeqGpu & st = *x.st;
+            if (!st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
+                (int) st.mtp_pend_toks.size() + 1 <= std::min(kVerifyWindow + 1, (int) batch_max_)) {
+                x.k = (int) st.mtp_pend_toks.size();
+            }
+            T0 += x.k + 1;
+        }
+        while (T0 > row_cap) {   // more rows than a pass holds: the longest catch-up is made alone
+            int big = -1;
+            for (int i = 0; i < C; ++i) {
+                NtpCh & x = ch[(size_t) i];
+                if (x.k > 0 && (big < 0 || x.k > ch[(size_t) big].k)) { big = i; }
+            }
+            if (big < 0) { break; }
+            T0 -= ch[(size_t) big].k;
+            ch[(size_t) big].k = 0;
+        }
+        // No pass has more rows than depth 0 (T0) or than the chain count (the later depths). Offloaded
+        // experts need run_moe to take one of its CPU MoE dispatch paths for that many rows.
+        if (mtp_has_ram && !cpu_moe_dispatch_ok(mtp_layer_, std::max(T0, C))) { return false; }
+        // Actual setup: ensure the index rows and make the catch-ups that could not ride in depth 0.
+        for (int i = 0; i < C; ++i) {
+            NtpCh & x = ch[(size_t) i];
+            SeqGpu & st = *x.st;
+            idx_ensure(st, st.len + (int64_t) x.c->n_max + 1);
+            if (x.k == 0) { flush_mtp_pipe(st); }   // no-op when the chain has nothing pending
+            x.n_keep = std::max<int64_t>(0, st.len - 1);
+        }
+        int max_depth = 0;
+        for (const NtpCh & x : ch) { max_depth = std::max(max_depth, (int) x.c->n_max); }
+        std::vector<BatchGrp> grp;
+        std::vector<int32_t> toks;
+        std::vector<int32_t> best_ids;
+        std::vector<float>   best_probs;
+        bool used_batched_head = false;
+        try {
+            bool any_live = true;
+            const size_t Eb = (size_t) E * sizeof(float);
+            for (int d = 0; d < max_depth && any_live; ++d) {
+                grp.clear();
+                toks.clear();
+                std::vector<int> live_idx;
+                int T = 0;   // the pass's rows so far
+                for (int i = 0; i < C; ++i) {
+                    NtpCh & x = ch[(size_t) i];
+                    SeqGpu & st = *x.st;
+                    if (!x.live || d >= (int) x.c->n_max) { continue; }
+                    BatchGrp g;
+                    g.st = x.st;
+                    g.r0 = T;
+                    if (d == 0) {
+                        // draft_p()'s first pass: the chain's pending catch-up rows and its first draft row
+                        const int     k     = x.k;
+                        const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+                        truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
+                        float * dst = w.streams + (size_t) T * (size_t) E;
+                        if (k > 0) {
+                            NCCK(cudaMemcpyAsync(dst, st.prev_h, Eb, cudaMemcpyDeviceToDevice, st0));
+                            if (k > 1) {
+                                NCCK(cudaMemcpyAsync(dst + E, verify_hidden(st), (size_t) (k - 1) * Eb,
+                                                     cudaMemcpyDeviceToDevice, st0));
+                            }
+                            mtp_ntp_poc_fused_rows_ += k;
+                        }
+                        NCCK(cudaMemcpyAsync(dst + (size_t) k * E, st.last_h, Eb, cudaMemcpyDeviceToDevice, st0));
+                        toks.insert(toks.end(), st.mtp_pend_toks.begin(), st.mtp_pend_toks.begin() + k);
+                        toks.push_back(x.c->last);
+                        st.mtp_pend_toks.clear();
+                        st.mtp_pend_from_pos0 = false;
+                        g.pos0 = kv_n0;
+                        g.n    = k + 1;
+                    } else {
+                        // The hidden row the previous pass left for this chain.
+                        NCCK(cudaMemcpyAsync(w.streams + (size_t) T * (size_t) E,
+                                             w.hidden + (size_t) x.row * (size_t) E, Eb,
+                                             cudaMemcpyDeviceToDevice, st0));
+                        toks.push_back(x.tok);
+                        g.pos0 = st.mtp_kv.n;
+                        g.n    = 1;
+                    }
+                    x.row = T + g.n - 1;
+                    T    += g.n;
+                    grp.push_back(g);
+                    live_idx.push_back(i);
+                }
+                if (grp.empty()) { break; }
+                best_ids.clear();
+                best_probs.clear();
+                run_mtp_batch_ntp_rows(grp, toks.data(), T, /*want_h_out=*/true, /*want_top=*/true,
+                                       best_ids, best_probs, &used_batched_head);
+                any_live = false;
+                for (size_t j = 0; j < live_idx.size(); ++j) {
+                    NtpCh & x = ch[(size_t) live_idx[j]];
+                    const int32_t id = (j < best_ids.size()) ? best_ids[j] : -1;
+                    const float   pt = (j < best_probs.size()) ? best_probs[j] : 0.0f;
+                    ++x.c->steps;
+                    if (id >= 0 && pt >= x.c->p_min) {
+                        x.c->tokens.push_back(id);
+                        x.c->p.push_back(pt);
+                        x.tok  = id;
+                        x.live = (int) x.c->tokens.size() < (int) x.c->n_max;
+                    } else {
+                        x.live = false;
+                    }
+                    any_live = any_live || x.live;
+                }
+            }
+        } catch (...) {
+            try {
+                for (int i = 0; i < C; ++i) {
+                    NtpCh & x = ch[(size_t) i];
+                    truncate_kv_st(x.st->mtp_kv, x.n_keep, x.st->kv_mode, st0);
+                }
+                (void) cudaStreamSynchronize(st0);
+                (void) cudaGetLastError();
+            } catch (...) {
+            }
+            throw;
+        }
+        // Leave every sequence as draft_p() leaves it: the head's K/V cut back to the rows before its token.
+        for (int i = 0; i < C; ++i) {
+            NtpCh & x = ch[(size_t) i];
+            truncate_kv_st(x.st->mtp_kv, x.n_keep, x.st->kv_mode, st0);
+        }
+        NCCK(cudaStreamSynchronize(st0));
+        sync_exp_stats();
+        // Debug hook (MAYA_NC_MTP_BATCH_POC_LOG=1): confirm the batched path ran, for real-serving validation.
+        static const bool mtp_batch_log = (env_flag("MAYA_NC_MTP_BATCH_POC_LOG") == 1);
+        if (mtp_batch_log) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft batched %d chains head=%s\n", C,
+                         used_batched_head ? "batched" : "gemv");
+        }
+        return true;
+    }
+
+    // Opt-in non-TP batched MTP draft PoC (MAYA_NC_MTP_BATCH_POC=1): two independent sequences draft
+    // two tokens each (two depths of the MTP head), each on its own mtp_kv. Three starting states are
+    // compared against serial draft_p calls from the identical state: no pending MTP tokens, a verify
+    // window's pending tokens (the batched first pass fuses them with the first draft row, as draft_p()'s
+    // fused first pass does), and a verify window at position 0 (draft_p() cannot fuse that catch-up, so
+    // the batched path makes it alone first). The draft id vectors must match exactly and the probabilities
+    // within 1e-5, and draft_chain::steps must reach n_max, so the comparison cannot pass through the base
+    // draft_batch fallback, which drafts serially and would match by construction. With
+    // MAYA_NC_BATCH_OFFLOAD_POC=1, RAM/CPU-offloaded experts in the MTP head are exercised too.
+    // Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+    int run_mtp_batch_ntp_self_test() {
+        static const bool offload_poc = (env_flag("MAYA_NC_BATCH_OFFLOAD_POC") == 1);
+        if (tp_ || devs_.size() != 1 || !mtp_) { return 2; }
+        if (kv_stream_on_) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: KV streaming is active "
+                                 "(ring KV layout is not supported by the PoC's kv_store path)\n");
+            return 2;
+        }
+        if (kv_cfg_.extended()) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: extended KV modes "
+                                 "(KVarN/q8+pt) store packed tiles, not flat rows\n");
+            return 2;
+        }
+        const int E = (int) E_;
+        // A host-staged token table ([embd: host]) leaves mtp_token_embd_.d null; embed_mtp_rows() stages
+        // its rows through the workspace pinned buffer like the serial draft_p() pass does.
+        const Workspace & w0 = devs_[0].ws;
+        const bool embd_host_ok = mtp_token_embd_on_host_ && w0.embd_row_d != nullptr &&
+                                  (size_t) batch_max_ * (size_t) mtp_token_embd_.rb <= w0.embd_row_cap;
+        if (!mtp_token_embd_.d && !embd_host_ok) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: the MTP token embedding is "
+                                 "not on the device and cannot be staged from host memory\n");
+            return 2;
+        }
+        if (E <= 0 || !mtp_layer_.nextn_enorm || !mtp_layer_.nextn_hnorm ||
+            !mtp_layer_.nextn_eh_proj.d || !mtp_layer_.attn_norm || !mtp_layer_.nextn_norm) { return 2; }
+        // The same expert placement restrictions as draft_batch_ntp_poc: a verify window's append only
+        // leaves the MTP catch-up pending when the head may defer it, and SSD, remote-helper and
+        // host-staged experts are not supported by the batched path.
+        if (mtp_layer_.has_helper || mtp_layer_.has_rhelper || mtp_layer_.has_ssd || mtp_layer_.has_host_stage) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: the MTP head has helper, "
+                                 "remote-helper, SSD or host-staged experts\n");
+            return 2;
+        }
+        bool mtp_has_ram = (mtp_layer_.n_ram > 0) || mtp_layer_.cpu_in_place;
+        for (uint8_t t : mtp_layer_.exp_tier) {
+            if (t == 0) { continue; }
+            if (t != 1) {
+                std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: the MTP head has "
+                                     "offloaded experts beyond RAM tier 1 (tier %d)\n", (int) t);
+                return 2;
+            }
+            if (!offload_poc) {
+                std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: the MTP head has RAM "
+                                     "experts; set MAYA_NC_BATCH_OFFLOAD_POC=1 to exercise them\n");
+                return 2;
+            }
+            mtp_has_ram = true;
+        }
+        if (!offload_poc && (mtp_layer_.up_table_d != nullptr || mtp_layer_.dn_table_d != nullptr || mtp_has_ram)) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: the MTP head does not keep "
+                                 "all experts in VRAM; set MAYA_NC_BATCH_OFFLOAD_POC=1 to exercise offloaded experts\n");
+            return 2;
+        }
+        // A pass never has more rows than batch_max_, so this covers every pass the batched path can run.
+        if (mtp_has_ram && !cpu_moe_dispatch_ok(mtp_layer_, (int) batch_max_)) {
+            std::fprintf(stderr, "nemochonk: non-TP batched MTP draft PoC skipped: run_moe cannot dispatch "
+                                 "the MTP head's RAM experts to the CPU pool for a batched pass\n");
+            return 2;
+        }
+        struct SeqGuard {
+            cuda_backend &be;
+            std::vector<int32_t> ids;
+            ~SeqGuard() {
+                for (int32_t id : ids) {
+                    try { if (id >= 0) { be.seq_free(id); } } catch (...) {}
+                }
+            }
+        } sg{*this};
+        auto new_seq = [&]() -> int32_t {
+            const int32_t id = seq_new();
+            sg.ids.push_back(id);
+            return id;
+        };
+        // The backend keeps a small number of sequences alive: free each scenario's before the next.
+        auto free_seq = [&](int32_t id) {
+            seq_free(id);
+            sg.ids.erase(std::remove(sg.ids.begin(), sg.ids.end(), id), sg.ids.end());
+        };
+        const int n_max = 2;
+        bool all_ok = true;
+        auto get_tok = [](const std::vector<int32_t> & v, size_t k) -> int32_t { return k < v.size() ? v[k] : -1; };
+        auto get_p   = [](const std::vector<float>   & v, size_t k) -> double {
+            return k < v.size() ? (double) v[k] : 0.0;
+        };
+        seq_input w;
+        append_options ao;
+        ao.logits = nc::logits_mode::none;
+        // A verify-window append: it leaves the MTP head's catch-up pending on the sequence.
+        auto append_win = [&](int32_t s, const std::vector<int32_t> & win) {
+            w.n = (int64_t) win.size();
+            w.tokens = win.data();
+            ao.verify_window = true;
+            append(s, w, ao);
+            ao.verify_window = false;
+        };
+        // The catch-up rows that must ride in the batched pass: a pass holds row_cap = batch_max_ rows,
+        // and a chain's catch-up is made alone when the chains together need more of them.
+        auto expect_fused = [&](const std::vector<int> & ks) {
+            const int row_cap = (int) batch_max_;
+            std::vector<int> k = ks;
+            int T0 = 0;
+            for (int v : k) { T0 += v + 1; }
+            while (T0 > row_cap) {
+                int big = -1;
+                for (int i = 0; i < (int) k.size(); ++i) {
+                    if (k[i] > 0 && (big < 0 || k[i] > k[big])) { big = i; }
+                }
+                if (big < 0) { break; }
+                T0 -= k[big];
+                k[big] = 0;
+            }
+            int fused = 0;
+            for (int v : k) { fused += v; }
+            return fused;
+        };
+        // Compare one batched draft against the serial reference. pend_ok: the pending state was really
+        // there before the batched draft. consumed_ok: the batched path left no pending tokens. The steps
+        // guard keeps the comparison from passing through the base draft_batch fallback.
+        auto compare = [&](const char * tag, std::vector<draft_chain> & chains,
+                           const std::vector<int32_t> & s_tok0, const std::vector<float> & s_p0,
+                           const std::vector<int32_t> & s_tok1, const std::vector<float> & s_p1,
+                           bool pend_ok, bool consumed_ok, int fused_rows, int want_fused_rows) {
+            // steps is only set by the batched path (one per depth); the base draft_batch fallback leaves it
+            // at 0, so requiring steps == n_max makes the comparison vacuous-proof.
+            const bool batch_ok = (chains[0].tokens.size() == (size_t) n_max && chains[1].tokens.size() == (size_t) n_max) &&
+                                  (chains[0].steps == n_max && chains[1].steps == n_max);
+            bool pass = batch_ok && pend_ok && consumed_ok && (fused_rows == want_fused_rows) &&
+                        (s_tok0.size() == (size_t) n_max && s_tok1.size() == (size_t) n_max) &&
+                        (chains[0].tokens == s_tok0) && (chains[1].tokens == s_tok1);
+            float max_p_diff = 0.0f;
+            if (pass) {
+                for (int k = 0; k < n_max; ++k) {
+                    max_p_diff = std::max(max_p_diff, std::fabs(chains[0].p[(size_t) k] - s_p0[(size_t) k]));
+                    max_p_diff = std::max(max_p_diff, std::fabs(chains[1].p[(size_t) k] - s_p1[(size_t) k]));
+                }
+                pass = max_p_diff <= 1e-5f;
+            }
+            std::fprintf(stderr,
+                         "nemochonk: non-TP batched MTP draft PoC [%s] (n_max=%d): "
+                         "seq0 batch_ids=[%d,%d] serial_ids=[%d,%d] batch_p=[%g,%g] serial_p=[%g,%g] "
+                         "seq1 batch_ids=[%d,%d] serial_ids=[%d,%d] batch_p=[%g,%g] serial_p=[%g,%g] "
+                         "steps=%d,%d pend=%d consumed=%d fused=%d/%d p_diff=%g %s\n",
+                         tag, n_max,
+                         get_tok(chains[0].tokens, 0), get_tok(chains[0].tokens, 1),
+                         get_tok(s_tok0, 0), get_tok(s_tok0, 1),
+                         get_p(chains[0].p, 0), get_p(chains[0].p, 1),
+                         get_p(s_p0, 0), get_p(s_p0, 1),
+                         get_tok(chains[1].tokens, 0), get_tok(chains[1].tokens, 1),
+                         get_tok(s_tok1, 0), get_tok(s_tok1, 1),
+                         get_p(chains[1].p, 0), get_p(chains[1].p, 1),
+                         get_p(s_p1, 0), get_p(s_p1, 1),
+                         chains[0].steps, chains[1].steps,
+                         (int) pend_ok, (int) consumed_ok, fused_rows, want_fused_rows,
+                         (double) max_p_diff, pass ? "PASS" : "FAIL");
+            all_ok = all_ok && pass;
+        };
+
+        // 1. A plain append leaves no pending MTP tokens.
+        {
+            const int32_t s0 = new_seq(), s1 = new_seq();
+            const std::vector<int32_t> base0 = {1, 2, 3, 4}, base1 = {5, 6, 7, 8};
+            w.n = 4;
+            w.tokens = base0.data(); append(s0, w, ao);
+            w.tokens = base1.data(); append(s1, w, ao);
+            NCCK(cudaDeviceSynchronize());
+            const restore_point rp0 = rp_take(s0), rp1 = rp_take(s1);
+            const bool pend_ok = seqs_[(size_t) s0]->mtp_pend_toks.empty() && seqs_[(size_t) s1]->mtp_pend_toks.empty();
+            std::vector<draft_chain> chains(2);
+            chains[0].seq = s0; chains[0].last = base0.back(); chains[0].n_max = n_max; chains[0].p_min = 0.0f;
+            chains[1].seq = s1; chains[1].last = base1.back(); chains[1].n_max = n_max; chains[1].p_min = 0.0f;
+            const int fused_before = mtp_ntp_poc_fused_rows_;
+            draft_batch(chains);
+            NCCK(cudaDeviceSynchronize());
+            const bool consumed_ok = seqs_[(size_t) s0]->mtp_pend_toks.empty() && seqs_[(size_t) s1]->mtp_pend_toks.empty();
+            const int fused_rows = mtp_ntp_poc_fused_rows_ - fused_before;
+            seq_restore(s0, rp0.id);
+            seq_restore(s1, rp1.id);
+            NCCK(cudaDeviceSynchronize());
+            std::vector<int32_t> s_tok0, s_tok1;
+            std::vector<float>   s_p0, s_p1;
+            draft_p(s0, base0.back(), n_max, 0.0f, s_tok0, s_p0);
+            draft_p(s1, base1.back(), n_max, 0.0f, s_tok1, s_p1);
+            NCCK(cudaDeviceSynchronize());
+            compare("no-pending", chains, s_tok0, s_p0, s_tok1, s_p1, pend_ok, consumed_ok, fused_rows, 0);
+            free_seq(s0);
+            free_seq(s1);
+        }
+
+        // 2. A verify window's append leaves the MTP catch-up pending; the batched first pass fuses it with
+        // the first draft row, as draft_p()'s fused first pass does. A restore point cannot hold pending
+        // tokens (rp_take flushes them), so the serial reference restores the base state and appends the
+        // same window again, which rebuilds the identical state.
+        {
+            const int32_t s0 = new_seq(), s1 = new_seq();
+            const std::vector<int32_t> base0 = {1, 2}, base1 = {5, 6};
+            const std::vector<int32_t> win0 = {9, 10, 11, 12, 13, 14, 15, 16};
+            const std::vector<int32_t> win1 = {17, 18, 19, 20, 21, 22, 23, 24};
+            w.n = 2;
+            w.tokens = base0.data(); append(s0, w, ao);
+            w.tokens = base1.data(); append(s1, w, ao);
+            NCCK(cudaDeviceSynchronize());
+            const restore_point rp0 = rp_take(s0), rp1 = rp_take(s1);
+            append_win(s0, win0);
+            append_win(s1, win1);
+            NCCK(cudaDeviceSynchronize());
+            const SeqGpu & st0 = *seqs_[(size_t) s0];
+            const SeqGpu & st1 = *seqs_[(size_t) s1];
+            const bool pend_ok = (st0.mtp_pend_toks == win0) && (st1.mtp_pend_toks == win1) &&
+                                 !st0.mtp_pend_from_pos0 && !st1.mtp_pend_from_pos0;
+            std::vector<draft_chain> chains(2);
+            chains[0].seq = s0; chains[0].last = win0.back(); chains[0].n_max = n_max; chains[0].p_min = 0.0f;
+            chains[1].seq = s1; chains[1].last = win1.back(); chains[1].n_max = n_max; chains[1].p_min = 0.0f;
+            const int fused_before = mtp_ntp_poc_fused_rows_;
+            draft_batch(chains);
+            NCCK(cudaDeviceSynchronize());
+            const bool consumed_ok = st0.mtp_pend_toks.empty() && st1.mtp_pend_toks.empty();
+            const int fused_rows = mtp_ntp_poc_fused_rows_ - fused_before;
+            seq_restore(s0, rp0.id);
+            seq_restore(s1, rp1.id);
+            append_win(s0, win0);
+            append_win(s1, win1);
+            NCCK(cudaDeviceSynchronize());
+            std::vector<int32_t> s_tok0, s_tok1;
+            std::vector<float>   s_p0, s_p1;
+            draft_p(s0, win0.back(), n_max, 0.0f, s_tok0, s_p0);
+            draft_p(s1, win1.back(), n_max, 0.0f, s_tok1, s_p1);
+            NCCK(cudaDeviceSynchronize());
+            compare("verify-window", chains, s_tok0, s_p0, s_tok1, s_p1, pend_ok, consumed_ok, fused_rows,
+                    expect_fused({(int) win0.size(), (int) win1.size()}));
+            free_seq(s0);
+            free_seq(s1);
+        }
+
+        // 3. A verify window at position 0: draft_p() cannot fuse its catch-up (there is no previous hidden
+        // row), so the batched path makes it alone first, as draft_p() does. The serial reference runs first
+        // on fresh sequences and the batched draft on recreated ones: an empty sequence cannot hold a restore
+        // point, and the backend keeps only a small number of sequences alive.
+        {
+            const std::vector<int32_t> win0 = {2, 4, 6, 8}, win1 = {1, 3, 5, 7};
+            int32_t s0 = new_seq(), s1 = new_seq();
+            append_win(s0, win0);
+            append_win(s1, win1);
+            NCCK(cudaDeviceSynchronize());
+            std::vector<int32_t> s_tok0, s_tok1;
+            std::vector<float>   s_p0, s_p1;
+            draft_p(s0, win0.back(), n_max, 0.0f, s_tok0, s_p0);
+            draft_p(s1, win1.back(), n_max, 0.0f, s_tok1, s_p1);
+            NCCK(cudaDeviceSynchronize());
+            free_seq(s0);
+            free_seq(s1);
+            s0 = new_seq();
+            s1 = new_seq();
+            append_win(s0, win0);
+            append_win(s1, win1);
+            NCCK(cudaDeviceSynchronize());
+            const SeqGpu & st0 = *seqs_[(size_t) s0];
+            const SeqGpu & st1 = *seqs_[(size_t) s1];
+            const bool pend_ok = (st0.mtp_pend_toks == win0) && (st1.mtp_pend_toks == win1) &&
+                                 st0.mtp_pend_from_pos0 && st1.mtp_pend_from_pos0;
+            std::vector<draft_chain> chains(2);
+            chains[0].seq = s0; chains[0].last = win0.back(); chains[0].n_max = n_max; chains[0].p_min = 0.0f;
+            chains[1].seq = s1; chains[1].last = win1.back(); chains[1].n_max = n_max; chains[1].p_min = 0.0f;
+            const int fused_before = mtp_ntp_poc_fused_rows_;
+            draft_batch(chains);
+            NCCK(cudaDeviceSynchronize());
+            const bool consumed_ok = st0.mtp_pend_toks.empty() && st1.mtp_pend_toks.empty();
+            const int fused_rows = mtp_ntp_poc_fused_rows_ - fused_before;
+            compare("verify-window-pos0", chains, s_tok0, s_p0, s_tok1, s_p1, pend_ok, consumed_ok, fused_rows, 0);
+            free_seq(s0);
+            free_seq(s1);
+        }
+        return all_ok ? 0 : 1;
+    }
+
+    // Non-TP batched trunk step_batch startup self-test (MAYA_NC_STEP_BATCH_NTP=1): two sequences advance
+    // one token each in one batched pass, compared against two serial steps from the identical restored
+    // state. Logits must match within tolerance, every sequence's length and per-layer KV length must
+    // match exactly, and step_batch_ntp_rows_ must advance by exactly 2 so the comparison cannot pass
+    // through the serial fallback. With MAYA_NC_BATCH_OFFLOAD_POC=1, RAM/CPU-offloaded experts are
+    // exercised too. Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+    // Tolerances scale with max(1, max_abs); PASS is not a bit-parity guarantee, especially for Q8 KV.
+    int run_step_batch_ntp_self_test() {
+        static const bool offload_poc = (env_flag("MAYA_NC_BATCH_OFFLOAD_POC") == 1);
+        if (tp_ || devs_.size() != 1 || mtp_ || kv_stream_on_ || kv_cfg_.extended()) { return 2; }
+        if (any_ssd_) { return 2; }
+        if (!offload_poc && (any_ram_ || cpu_moe_)) { return 2; }
+        if ((int) batch_max_ < 2) { return 2; }
+        const int nv = (int) m_.hp.n_vocab;
+        struct SeqGuard {
+            cuda_backend &be; std::vector<int32_t> ids;
+            ~SeqGuard() { for (int32_t id : ids) { try { if (id >= 0) { be.seq_free(id); } } catch (...) {} } }
+        } sg{*this};
+        auto new_seq = [&]() -> int32_t { const int32_t id = seq_new(); sg.ids.push_back(id); return id; };
+        const int32_t s0 = new_seq(), s1 = new_seq();
+        seq_input w; append_options ao; ao.logits = nc::logits_mode::none;
+        const std::vector<int32_t> base0 = {1, 2, 3, 4}, base1 = {5, 6, 7, 8};
+        w.n = 4; w.tokens = base0.data(); append(s0, w, ao);
+        w.tokens = base1.data(); append(s1, w, ao);
+        NCCK(cudaDeviceSynchronize());
+        const restore_point rp0 = rp_take(s0), rp1 = rp_take(s1);
+        auto kv_lens = [&](int32_t s) {
+            std::vector<int64_t> out;
+            for (const auto & kv : seqs_[(size_t) s]->kv) { out.push_back(kv.n); }
+            return out;
+        };
+        // The new row's K and V per layer, as floats (all KV modes: f32, f16, q8).
+        auto kv_content = [&](int32_t s, int64_t pos, std::vector<float> & out) {
+            out.clear();
+            SeqGpu & st = *seqs_[(size_t) s];
+            const int m = st.kv_mode;
+            auto read_row = [&](const uint8_t * base, int dim, std::vector<float> & dst) {
+                const size_t rb = kv_row_bytes(m, dim);
+                const uint8_t * row = base + (size_t) pos * rb;
+                const int em = (m == 2 && (dim & 31) != 0) ? 1 : m;
+                if (em == 0) {
+                    const float * r = reinterpret_cast<const float *>(row);
+                    dst.insert(dst.end(), r, r + dim);
+                } else if (em == 1) {
+                    const __half * r = reinterpret_cast<const __half *>(row);
+                    for (int i = 0; i < dim; ++i) { dst.push_back(__half2float(r[i])); }
+                } else {
+                    for (int i = 0; i < dim; ++i) {
+                        const uint8_t * blk = row + (size_t) (i >> 5) * 34u;
+                        const uint16_t h = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+                        const float d = __half2float(*reinterpret_cast<const __half *>(&h));
+                        const int8_t q = reinterpret_cast<const int8_t *>(blk + 2)[i & 31];
+                        dst.push_back(d * (float) q);
+                    }
+                }
+            };
+            for (const auto & kv : st.kv) {
+                read_row(kv.k, (int) D_, out);
+                read_row(kv.v, (int) Vd_, out);
+            }
+        };
+        // Batched step: one token each, in one call.
+        std::vector<float> lb0, lb1, kc0_b, kc1_b;
+        step_input e0, e1;
+        e0.seq = s0; e0.token = 9;  e0.logits_out = &lb0;
+        e1.seq = s1; e1.token = 10; e1.logits_out = &lb1;
+        std::vector<step_input> in(2); in[0] = e0; in[1] = e1;
+        const int before = step_batch_ntp_rows_;
+        step_batch(in);
+        NCCK(cudaDeviceSynchronize());
+        const int batched_rows = step_batch_ntp_rows_ - before;
+        const int64_t len0_b = seqs_[(size_t) s0]->len, len1_b = seqs_[(size_t) s1]->len;
+        const std::vector<int64_t> kvn0_b = kv_lens(s0), kvn1_b = kv_lens(s1);
+        kv_content(s0, 4, kc0_b); kv_content(s1, 4, kc1_b);
+        // Serial reference from the identical restored state: one entry per call.
+        seq_restore(s0, rp0.id); seq_restore(s1, rp1.id);
+        NCCK(cudaDeviceSynchronize());
+        std::vector<float> ls0, ls1, kc0_s, kc1_s;
+        step_input e0s, e1s;
+        e0s.seq = s0; e0s.token = 9;  e0s.logits_out = &ls0;
+        e1s.seq = s1; e1s.token = 10; e1s.logits_out = &ls1;
+        std::vector<step_input> in0(1); in0[0] = e0s; step_batch(in0);
+        std::vector<step_input> in1(1); in1[0] = e1s; step_batch(in1);
+        NCCK(cudaDeviceSynchronize());
+        const int64_t len0_s = seqs_[(size_t) s0]->len, len1_s = seqs_[(size_t) s1]->len;
+        const std::vector<int64_t> kvn0_s = kv_lens(s0), kvn1_s = kv_lens(s1);
+        kv_content(s0, 4, kc0_s); kv_content(s1, 4, kc1_s);
+        bool pass = (batched_rows == 2) && (lb0.size() == (size_t) nv) && (lb1.size() == (size_t) nv) &&
+                    (ls0.size() == (size_t) nv) && (ls1.size() == (size_t) nv) &&
+                    (len0_b == len0_s) && (len1_b == len1_s) && (kvn0_b == kvn0_s) && (kvn1_b == kvn1_s);
+        // For supported KV modes, require non-empty content vectors so the test cannot pass vacuously.
+        const int kvm = seqs_[(size_t) s0]->kv_mode;
+        const bool kv_supported = (kvm == 0 || kvm == 1 || kvm == 2);
+        if (kv_supported && !kvn0_b.empty()) {
+            pass = pass && !kc0_b.empty() && !kc1_b.empty() && !kc0_s.empty() && !kc1_s.empty();
+        }
+        float max_diff_l = 0.0f, max_abs_l = 0.0f, max_diff_k = 0.0f, max_abs_k = 0.0f;
+        auto compare_vec = [&](const std::vector<float> & a, const std::vector<float> & b,
+                               float & md, float & ma) {
+            if (a.size() != b.size()) { pass = false; return; }
+            for (float x : a) { ma = std::max(ma, std::fabs(x)); }
+            for (size_t i = 0; i < a.size(); ++i) { md = std::max(md, std::fabs(a[i] - b[i])); }
+        };
+        float tol = 0.0f;
+        if (pass) {
+            compare_vec(lb0, ls0, max_diff_l, max_abs_l);
+            compare_vec(lb1, ls1, max_diff_l, max_abs_l);
+            compare_vec(kc0_b, kc0_s, max_diff_k, max_abs_k);
+            compare_vec(kc1_b, kc1_s, max_diff_k, max_abs_k);
+            const float tol_l = 1e-3f * std::max(1.0f, max_abs_l);
+            const float rel_kv = (kvm == 0) ? 1e-3f : (kvm == 1) ? 5e-3f : 2e-2f;
+            const float tol_k = rel_kv * std::max(1.0f, max_abs_k);
+            pass = (max_diff_l <= tol_l) && (max_diff_k <= tol_k);
+            tol = std::max(tol_l, tol_k);
+        }
+        std::fprintf(stderr,
+                     "nemochonk: non-TP batched trunk step_batch PoC: batched_rows=%d len=%lld/%lld "
+                     "kvn=%zu/%zu logits=%zu/%zu kv floats=%zu max_diff=%g tol=%g %s\n",
+                     batched_rows, (long long) len0_b, (long long) len1_b, kvn0_b.size(), kvn1_b.size(),
+                     lb0.size(), lb1.size(), kc0_b.size(), (double) std::max(max_diff_l, max_diff_k), (double) tol,
+                     pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
     }
     const std::vector<BatchGrp> * bgrp_ = nullptr;
     uint32_t bc_grp_k0_   = 0;                   // first broadcast slot of the current row group
@@ -34805,7 +36137,8 @@ class cuda_backend final : public backend {
     void bg_drop(const void *) {}
 #endif
 
-    // Batched decode step for tensor parallel (opt-in: MAYA_NC_BATCH=1, CUDA only). N sequences advance by one token
+    // Batched decode step for tensor parallel (opt-in: MAYA_NC_BATCH=1, CUDA only); on HIP the non-TP single-GPU
+    // case is the default instead (run_step_batch_single_impl). N sequences advance by one token
     // each in one pass: weight GEMMs, MoE and all-reduces run once for all N rows; KV store, indexer/top-k (with the
     // GPU 0 selection broadcast), sparse attention and gdp recurrence run per row on that row's sequence. Supports MTP
     // catch-up and compact GPU nucleus extraction (MAYA_NC_BATCH_NUCLEUS). Returns false to fall through to
@@ -34813,27 +36146,26 @@ class cuda_backend final : public backend {
     bool try_step_batch_bgrp(const std::vector<step_input> & in) {
         check_ready_for_inference("try_step_batch_bgrp");
         static const bool batch_env = (env_flag("MAYA_NC_BATCH") == 1);
-        if (!batch_env || kv_cfg_.extended()) { return false; }
-        
+#if defined(MAYA_USE_HIP)
+        // The non-TP single-GPU batched step is the HIP default: run_step_batch_single_impl checks every
+        // constraint and falls through to the serial path when one does not hold. Other builds keep the
+        // MAYA_NC_STEP_BATCH_NTP=1 opt-in.
+        const bool ntp_on = true;
+#else
+        const bool ntp_on = (env_flag("MAYA_NC_STEP_BATCH_NTP") == 1);
+#endif
+        if (kv_cfg_.extended()) { return false; }
+        if (!tp_ && !ntp_on) { return false; }
+        if (tp_ && !batch_env) { return false; }
+
         // Non-TP path: single GPU batched step
         if (!tp_) {
             std::vector<const step_input *> v;
             for (const step_input & s : in) {
-                if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
+                if (s.logits_out == nullptr) { return false; }
+                if (s.seq >= 0) { v.push_back(&s); }
             }
             if (v.size() < 2) { return false; }
-            
-            std::vector<int32_t> toks;
-            for (const step_input * sp : v) { toks.push_back(sp->token); }
-            
-            std::vector<BatchGrp> grp(v.size());
-            for (size_t i = 0; i < v.size(); ++i) {
-                grp[i].st = seqs_[(size_t) v[i]->seq].get();
-                grp[i].r0 = (int) i;
-                grp[i].n = 1;
-                grp[i].vw = false;
-            }
-            
             return run_step_batch_single_impl(v);
         }
         
@@ -40664,6 +41996,16 @@ class cuda_backend final : public backend {
         return l.cpu_in_place || (l.n_ram > 0 && l.ram_n_parts > 0);
     }
 
+    // True when run_moe dispatches the layer's offloaded (RAM) experts to the CPU pool for a pass of T
+    // rows: its small-T early path, or its general CPU-pool path. Without one of these the generic GPU
+    // path would skip the RAM experts and produce wrong logits. Both branches only get stricter as T
+    // grows, so checking a pass's largest T covers every smaller pass.
+    bool cpu_moe_dispatch_ok(const LayerGpu & l, int T) const {
+        if (T <= kVerifyWindow && can_cpu_moe_here(l, T)) { return true; }
+        return cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
+               (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_);
+    }
+
     bool can_cpu_moe_early(const LayerGpu & l, int T) const {
         if (!cpu_moe_shortcut_overlap_ || T <= 0 || T > kVerifyWindow || l.has_helper || tp_) { return false; }
         if (l.has_ssd && !cpu_moe_tier2_) { return false; }
@@ -41296,9 +42638,7 @@ class cuda_backend final : public backend {
 
         // Enqueue VRAM-resident experts on st BEFORE running CPU experts so both execute in parallel!
         if (!vram_t1_pre && n_gpu_u > 0) {
-            if (!l.up_table_d) {
-                NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
-            }
+            NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             int32_t * d_n_uniq = w.moe_n_uniq;
             int32_t * d_uniq   = w.moe_uniq_eids;
             int32_t * d_off    = w.moe_exp_off;
@@ -45784,90 +47124,8 @@ class cuda_backend final : public backend {
         cudaSetDevice(d.runtime);
         if (embd) {
             NCCK(cudaMemcpyAsync(w.x, embd, (size_t) T * (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice, st0));
-        } else if (T > 1 && !mtp_token_embd_on_host_) {
-            NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
-            if (mtp_token_embd_.type == T_Q8_0) {
-                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
-            } else if (mtp_token_embd_.type == T_Q6_K) {
-                iq_gpu_launch_embed_tokens_q6_k(mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1, T, st0);
-            } else if (mtp_token_embd_.type == T_BF16) {
-                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
-            } else if (mtp_token_embd_.type == T_F32) {
-                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
-            } else {
-                throw error("cuda backend: mtp_token_embd type is not supported");
-            }
-        } else if (T > 1 && mtp_token_embd_on_host_ && w.embd_row_h != nullptr && w.d_iota != nullptr &&
-                   (size_t) T * mtp_token_embd_.rb <= w.embd_row_cap) {
-            if (w.embd_h2d_busy && w.ev_embd_h2d) {
-                NCCK(cudaEventSynchronize(w.ev_embd_h2d));
-                w.embd_h2d_busy = false;
-            }
-            const size_t rb = (size_t) mtp_token_embd_.rb;
-            for (int t = 0; t < T; ++t) {
-                std::memcpy(w.embd_row_h + (size_t) t * rb, m_.token_embd->data + (size_t) tokens[t] * rb, rb);
-            }
-            NCCK(cudaMemcpyAsync(w.embd_row_d, w.embd_row_h, (size_t) T * rb, cudaMemcpyHostToDevice, st0));
-            if (w.ev_embd_h2d) {
-                NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
-                w.embd_h2d_busy = true;
-            }
-            if (mtp_token_embd_.type == T_Q8_0) {
-                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    w.embd_row_d, mtp_token_embd_.rb, w.d_iota, w.x, (int) E_, 1);
-            } else if (mtp_token_embd_.type == T_Q6_K) {
-                iq_gpu_launch_embed_tokens_q6_k(w.embd_row_d, mtp_token_embd_.rb, w.d_iota, w.x, (int) E_, 1, T, st0);
-            } else if (mtp_token_embd_.type == T_BF16) {
-                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    reinterpret_cast<const uint16_t *>(w.embd_row_d), mtp_token_embd_.rb, w.d_iota, w.x, (int) E_, 1);
-            } else if (mtp_token_embd_.type == T_F32) {
-                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
-                    reinterpret_cast<const float *>(w.embd_row_d), mtp_token_embd_.rb, w.d_iota, w.x, (int) E_, 1);
-            } else {
-                throw error("cuda backend: mtp_token_embd type is not supported");
-            }
         } else {
-            for (int t = 0; t < T; ++t) {
-                const uint8_t * row_d = nullptr;
-                if (mtp_token_embd_on_host_) {
-                    uint8_t * dst_r = w.embd_row_d + (size_t) t * mtp_token_embd_.rb;
-                    const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * mtp_token_embd_.rb;
-                    if (w.embd_row_h != nullptr) {
-                        if (w.embd_h2d_busy && w.ev_embd_h2d) {
-                            NCCK(cudaEventSynchronize(w.ev_embd_h2d));
-                            w.embd_h2d_busy = false;
-                        }
-                        uint8_t * pin_r = w.embd_row_h + (size_t) t * mtp_token_embd_.rb;
-                        std::memcpy(pin_r, src_r, mtp_token_embd_.rb);
-                        NCCK(cudaMemcpyAsync(dst_r, pin_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
-                        if (w.ev_embd_h2d) {
-                            NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
-                            w.embd_h2d_busy = true;
-                        }
-                    } else {
-                        NCCK(cudaMemcpyAsync(dst_r, src_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
-                    }
-                    row_d = dst_r;
-                } else {
-                    row_d = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
-                }
-                if (mtp_token_embd_.type == T_Q8_0) {
-                    embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, w.x + (size_t) t * E_, (int) E_);
-                } else if (mtp_token_embd_.type == T_Q6_K) {
-                    iq_gpu_launch_embed_q6_k(row_d, w.x + (size_t) t * E_, (int) E_, 1, st0);
-                } else if (mtp_token_embd_.type == T_BF16) {
-                    const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
-                    embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
-                } else if (mtp_token_embd_.type == T_F32) {
-                    const float * row = reinterpret_cast<const float *>(row_d);
-                    embed_row_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
-                } else {
-                    throw error("cuda backend: mtp_token_embd type is not supported");
-                }
-            }
+            embed_mtp_rows(tokens, T, st0);
         }
         NCCK(cudaGetLastError());
         launch_rmsnorm(w.x, mtp_layer_.nextn_enorm, w.ffn_in, (int) E_, T, st0);
@@ -46021,6 +47279,16 @@ class cuda_backend final : public backend {
                 embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, sst>>>(
                     reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
             }
+            if (poc_mtp_buf_ != nullptr && poc_mtp_seq_ >= 0 && &st == seqs_[(size_t) poc_mtp_seq_].get() &&
+                T == poc_mtp_target_T_) {
+                float *dx = poc_mtp_x_ + (size_t) poc_mtp_row_ * E_;
+                float *dh = poc_mtp_hin_ + (size_t) poc_mtp_row_ * E_;
+                NCCK(cudaMemcpyAsync(dx, w.x, (size_t) T * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, sst));
+                NCCK(cudaMemcpyAsync(dh, h_in, (size_t) T * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, sst));
+                poc_mtp_mask_ |= 1u;
+            }
             launch_rmsnorm(w.x, mtp_layer_.nextn_enorm, w.ffn_in, (int) E_, T, sst);
             launch_rmsnorm(h_in, mtp_layer_.nextn_hnorm, w.mixer, (int) E_, T, sst);
             if ((E_ & 3) == 0) {
@@ -46035,6 +47303,16 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, sst);
             launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, sst);
+            if (poc_mtp_buf_ != nullptr && poc_mtp_seq_ >= 0 && &st == seqs_[(size_t) poc_mtp_seq_].get() &&
+                T == poc_mtp_target_T_) {
+                float *df = poc_mtp_final_mixed_ + (size_t) poc_mtp_row_ * E_;
+                float *da = poc_mtp_attn_out_ + (size_t) poc_mtp_row_ * E_;
+                NCCK(cudaMemcpyAsync(df, w.final_mixed, (size_t) T * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, sst));
+                NCCK(cudaMemcpyAsync(da, w.x, (size_t) T * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, sst));
+                poc_mtp_mask_ |= 2u;
+            }
             if (mtp_layer_.ffn == ffn_kind::moe) {
                 launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, sst);
                 if (use_flag_sync && mtp_layer_.has_helper) {
@@ -47548,8 +48826,8 @@ class cuda_backend final : public backend {
         } else
 #endif
         {
+            Workspace w2 = w;
             for (int j = 0; j < B; ++j) {
-                Workspace    w2 = w;
                 w2.qkv       = w.qkv + (size_t) j * (size_t) qdim_loc;
                 w2.idx_q     = w.idx_q + (size_t) j * (size_t) iqdim;
                 w2.idx_w     = w.idx_w + (size_t) j * (size_t) Ih_;
@@ -51524,6 +52802,24 @@ int cuda_attn_rows_real_self_test(backend &be) {
     auto *p = dynamic_cast<cuda_backend *>(&be);
     if (!p) { return 2; }
     return p->run_real_attn_rows_poc();
+}
+
+int cuda_mtp_rows_real_self_test(backend &be) {
+    auto *p = dynamic_cast<cuda_backend *>(&be);
+    if (!p) { return 2; }
+    return p->run_mtp_rows_real_self_test();
+}
+
+int cuda_mtp_batch_ntp_self_test(backend &be) {
+    auto *p = dynamic_cast<cuda_backend *>(&be);
+    if (!p) { return 2; }
+    return p->run_mtp_batch_ntp_self_test_public();
+}
+
+int cuda_step_batch_ntp_self_test(backend &be) {
+    auto *p = dynamic_cast<cuda_backend *>(&be);
+    if (!p) { return 2; }
+    return p->run_step_batch_ntp_self_test_public();
 }
 
 int cuda_kv_convert_self_test(int device_id, std::ostream & out) {
