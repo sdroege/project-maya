@@ -972,6 +972,10 @@ int run(int argc, char ** argv) {
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
             c.repeatable = repeatable;
+            if (env_i64("MAYA_NC_ATTN_ROWS_REAL_POC", 0, 1, 0) != 0) {
+                c.n_seq_max = std::max<int32_t>(c.n_seq_max, 2);
+                c.kv_streaming = "off";
+            }
             if (!a.rhelper.empty() && a.backend == "sycl") {
                 return fail("--rhelper is supported for CUDA and HIP backends only", 2);
             }
@@ -979,6 +983,11 @@ int run(int argc, char ** argv) {
             c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);
             nc::startup_phase("backend ready (CUDA init, planner, weight upload, buffers)");
+            if (env_i64("MAYA_NC_ATTN_ROWS_REAL_POC", 0, 1, 0) != 0) {
+                const int poc_rc = nc::cuda_attn_rows_real_self_test(*be);
+                if (poc_rc == 1) { return fail("real-cache attention PoC failed", 1); }
+                if (poc_rc == 2) { say("maya-nemochonk: real-cache attention PoC skipped"); }
+            }
 #endif
         }
     } catch (const nc::unsafe_gpu_error & e) {

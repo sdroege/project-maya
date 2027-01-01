@@ -44,6 +44,9 @@ std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_o
 // Returns 0 on pass, >0 failure count on mismatch.
 int cuda_kv_convert_self_test(int device_id, std::ostream & out);
 
+// Real per-sequence KV attention PoC. Returns 0 on pass, 1 on mismatch, 2 if unsupported.
+int cuda_attn_rows_real_self_test(backend &be);
+
 // Runs an experts-only CUDA/HIP helper process serving MoE expert slices to a lead process over POSIX SHM.
 int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name);
 
